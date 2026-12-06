@@ -6,7 +6,9 @@ const cors = require("cors");
 const crypto = require("crypto");
 const rateLimit = require("express-rate-limit");
 const { Pool } = require("pg");
-require("dotenv").config();
+require("dotenv").config({
+    path: path.join(__dirname, ".env"),
+});
 
 const pool = new Pool({
     connectionString: process.env.DATABASE_URL,
@@ -57,7 +59,10 @@ const USERS_PATH = path.join(__dirname, "users.json");
 // ============================================================
 
 const DEVTRUST_V3_ABI = [
-    // Contract reads
+    // ========================================================
+    // CONTRACT CONFIGURATION
+    // ========================================================
+
     "function trustName() view returns (string)",
     "function owner() view returns (address)",
     "function oracle() view returns (address)",
@@ -65,43 +70,127 @@ const DEVTRUST_V3_ABI = [
     "function challengePeriod() view returns (uint256)",
     "function nextPRId() view returns (uint256)",
 
-    // PR registration
-    "function registerPR(string repository,uint256 prNumber,string prUrl,address company,uint256 reviewerRewardPool,uint256 minReviewerStake) payable returns (uint256)",
+    // ========================================================
+    // PR REGISTRATION
+    // Developer provides only repository, PR number and URL.
+    // Developer stake is sent as msg.value.
+    // ========================================================
 
-    // Reviewer staking
+    "function registerPR(string repository,uint256 prNumber,string prUrl) payable returns (uint256)",
+
+    // ========================================================
+    // COMPANY CONFIGURATION
+    // Connected company/maintainer becomes the PR company.
+    // msg.value funds the reviewer reward pool.
+    // ========================================================
+
+    "function configurePR(uint256 prId,uint256 minApprovalStake) payable",
+
+    // ========================================================
+    // REVIEWER STAKING
+    // true  = Approve + Stake
+    // false = Reject + Stake
+    // ========================================================
+
     "function stakeOnPR(uint256 prId,bool approveVote) payable",
 
-    // Oracle verification
+    // ========================================================
+    // ORACLE
+    // ========================================================
+
     "function verifyPRMerged(uint256 prId,string mergeCommit)",
 
-    // Company decision
+    // ========================================================
+    // COMPANY DECISION
+    // ========================================================
+
     "function approvePR(uint256 prId)",
     "function rejectPR(uint256 prId)",
 
-    // Settlement
+    // ========================================================
+    // SETTLEMENT
+    // ========================================================
+
     "function settlePR(uint256 prId)",
 
-    // PR reads
-    "function getPRBasic(uint256 prId) view returns (uint256,string,uint256,string,address,address)",
-    "function getPRStaking(uint256 prId) view returns (uint256,uint256)",
-    "function getPRStatus(uint256 prId) view returns (uint8,bool)",
-    "function getPRMergeInfo(uint256 prId) view returns (uint256,uint256,string)",
+    // ========================================================
+    // PR INFORMATION
+    // ========================================================
 
-    // V3 testing eligibility
-    "function getPRThreshold(uint256 prId) view returns (uint256,bool)",
+    "function getPRBasic(uint256 prId) view returns (uint256 id,string repository,uint256 prNumber,string prUrl,address developer,address company)",
+
+    "function getPRStaking(uint256 prId) view returns (uint256 developerStake,uint256 reviewerRewardPool,uint256 totalReviewerStake,uint256 reviewerCount)",
+
+    "function getPRStatus(uint256 prId) view returns (uint8 status,uint256 createdAt,uint256 mergedAt,uint256 challengeDeadline,bool settled)",
+
+    "function getPRMergeInfo(uint256 prId) view returns (string repository,uint256 prNumber,string prUrl,string mergeCommit)",
+
+    // ========================================================
+    // REVIEWER VOTES / TESTING ELIGIBILITY
+    // ========================================================
+
+    "function getPRReviewerVotes(uint256 prId) view returns (uint256 totalApproveStake,uint256 totalRejectStake,uint256 totalReviewerStake,uint256 reviewerCount)",
+
+    "function getPRThreshold(uint256 prId) view returns (uint256 minApprovalStake,bool testingEligible)",
+
     "function isEligibleForTesting(uint256 prId) view returns (bool)",
-    "function getTestingEligibility(uint256 prId) view returns (uint256,uint256,bool)",
 
-    // Reviewer reads
-    "function getReview(uint256 prId,address reviewer) view returns (address,uint256,bool,bool,bool)",
+    "function getTestingEligibility(uint256 prId) view returns (uint256 totalApproveStake,uint256 minApprovalStake,bool testingEligible)",
+
+    "function getPRDetails(uint256 prId) view returns (uint256 developerStake,uint256 reviewerRewardPool,uint256 totalReviewerStake,uint256 totalApproveStake,uint256 totalRejectStake,uint256 reviewerCount,uint256 minApprovalStake,bool testingEligible)",
+
+    // ========================================================
+    // REVIEW INFORMATION
+    // ========================================================
+
+    "function getReview(uint256 prId,address reviewer) view returns (address reviewer,uint256 stake,bool approveVote,bool settled,bool exists)",
+
     "function getReviewerCount(uint256 prId) view returns (uint256)",
+
     "function getReviewerAt(uint256 prId,uint256 index) view returns (address)",
 
-    // Reputation / SBT
-    "function getDeveloperReputation(address developer) view returns (uint256)",
-    "function getSBTInfo(uint256 tokenId) view returns (uint256,address,uint256)",
-];
+    // ========================================================
+    // REPUTATION / SBT
+    // ========================================================
 
+    "function reputation(address developer) view returns (uint256)",
+
+    "function getSBTInfo(uint256 tokenId) view returns (address developer,uint256 prId,string repository,uint256 prNumber)",
+
+    "function getDeveloperTokens(address developer) view returns (uint256[])",
+
+    // ========================================================
+    // EVENTS
+    // ========================================================
+
+    "event PRRegistered(uint256 indexed prId,string repository,uint256 prNumber,address indexed developer,uint256 developerStake)",
+
+    "event DeveloperStakeDeposited(uint256 indexed prId,address indexed developer,uint256 amount)",
+
+    "event PRConfigured(uint256 indexed prId,address indexed company,uint256 reviewerRewardPool,uint256 minApprovalStake)",
+
+    "event ReviewerStaked(uint256 indexed prId,address indexed reviewer,uint256 amount,bool approveVote)",
+
+    "event ApprovalStakeThresholdReached(uint256 indexed prId,uint256 totalApproveStake,uint256 minApprovalStake)",
+
+    "event PRMergeVerified(uint256 indexed prId,string mergeCommit,uint256 timestamp,uint256 challengeDeadline)",
+
+    "event PRApproved(uint256 indexed prId,address indexed company)",
+
+    "event PRRejected(uint256 indexed prId,address indexed company)",
+
+    "event ReviewerRewarded(uint256 indexed prId,address indexed reviewer,uint256 stakeReturned,uint256 reward)",
+
+    "event ReviewerSlashed(uint256 indexed prId,address indexed reviewer,uint256 amount)",
+
+    "event DeveloperStakeReturned(uint256 indexed prId,address indexed developer,uint256 amount)",
+
+    "event DeveloperReputationUpdated(address indexed developer,uint256 newReputation)",
+
+    "event SkillSBTMinted(uint256 indexed tokenId,address indexed developer,uint256 indexed prId)",
+
+    "event PRSettled(uint256 indexed prId,bool approved,uint256 reviewerCount,uint256 totalReviewerStake)",
+];
 // ============================================================
 // FILE DATABASE
 // ============================================================
@@ -362,6 +451,46 @@ async function findDevTrustPR(repository, githubPRNumber) {
 // DATABASE QUEUE
 // ============================================================
 
+async function saveBlockchainTransaction({
+    prId,
+    jobType,
+    txHash = null,
+    status,
+    errorMessage = null,
+    walletAddress = null,
+    blockNumber = null,
+    createdAt = null,
+    confirmedAt = null,
+}) {
+    await pool.query(
+        `
+        INSERT INTO blockchain_transactions (
+            pr_id,
+            job_type,
+            tx_hash,
+            status,
+            error_message,
+            wallet_address,
+            block_number,
+            created_at,
+            confirmed_at
+        )
+        VALUES ($1, $2, $3, $4, $5, $6, $7, COALESCE($8, NOW()), $9)
+        `,
+        [
+            prId,
+            jobType,
+            txHash,
+            status,
+            errorMessage,
+            walletAddress,
+            blockNumber,
+            createdAt,
+            confirmedAt,
+        ]
+    );
+}
+
 function addBlockchainJob(job) {
     const db = readJSON(DB_PATH, []);
 
@@ -395,6 +524,52 @@ function addBlockchainJob(job) {
 
     return entry;
 }
+// ============================================================
+// BLOCKCHAIN TRANSACTION HISTORY
+// ============================================================
+
+app.get("/api/transactions/:prId", async (req, res) => {
+    try {
+        const prId = Number(req.params.prId);
+
+        if (!Number.isInteger(prId) || prId <= 0) {
+            return res.status(400).json({
+                error: "Invalid PR ID",
+            });
+        }
+
+        const result = await pool.query(
+            `
+            SELECT
+                id,
+                pr_id AS "prId",
+                job_type AS "jobType",
+                tx_hash AS "txHash",
+                status,
+                error_message AS "errorMessage",
+                wallet_address AS "walletAddress",
+                block_number AS "blockNumber",
+                created_at AS "createdAt",
+                confirmed_at AS "confirmedAt"
+            FROM blockchain_transactions
+            WHERE pr_id = $1
+            ORDER BY created_at DESC
+            `,
+            [prId]
+        );
+
+        return res.json(result.rows);
+    } catch (error) {
+        console.error(
+            "Failed to fetch blockchain transactions:",
+            error
+        );
+
+        return res.status(500).json({
+            error: "Failed to fetch blockchain transactions",
+        });
+    }
+});
 
 // ============================================================
 // GITHUB OAUTH
@@ -630,6 +805,66 @@ app.post(
             `Matched GitHub PR #${githubPRNumber} ` +
             `to DevTrust PR #${devTrustPRId}`
         );
+	
+	// --------------------------------------------------------
+// Check V3 testing eligibility before oracle verification.
+// Only APPROVE reviewer stake contributes to the threshold.
+// --------------------------------------------------------
+
+let testingEligibility;
+
+try {
+    testingEligibility =
+        await contract.getTestingEligibility(
+            devTrustPRId
+        );
+} catch (error) {
+    console.error(
+        "Could not read testing eligibility:",
+        error.shortMessage || error.message
+    );
+
+    return res
+        .status(500)
+        .send("Could not read testing eligibility");
+}
+
+const totalApproveStake =
+    testingEligibility[0];
+
+const minApprovalStake =
+    testingEligibility[1];
+
+const testingEligible =
+    testingEligibility[2];
+
+console.log(
+    "Total approve stake:",
+    ethers.formatEther(totalApproveStake),
+    "ETH"
+);
+
+console.log(
+    "Required approval stake:",
+    ethers.formatEther(minApprovalStake),
+    "ETH"
+);
+
+
+console.log(
+    "Testing eligible:",
+    testingEligible
+);
+
+if (!testingEligible) {
+    console.log(
+        `DevTrust PR #${devTrustPRId} is not yet eligible for company testing.`
+    );
+
+    return res
+        .status(200)
+        .send("PR merged but not yet eligible for testing");
+}
 
         // --------------------------------------------------------
         // Verify only MERGED PRs.
@@ -1042,6 +1277,17 @@ async function processQueue() {
             job.completedAt =
                 new Date().toISOString();
 
+	    await saveBlockchainTransaction({
+    prId: job.prId,
+    jobType: job.type,
+    txHash: receipt.hash,
+    status: "COMPLETED",
+    walletAddress: oracleWallet.address,
+    blockNumber: receipt.blockNumber,
+    createdAt: job.createdAt,
+    confirmedAt: job.completedAt,
+});
+
             console.log(
                 `Blockchain transaction confirmed: ${receipt.hash}`
             );
@@ -1059,6 +1305,15 @@ async function processQueue() {
             ) {
                 job.status =
                     "FAILED";
+
+		await saveBlockchainTransaction({
+        prId: job.prId,
+        jobType: job.type,
+        status: "FAILED",
+        errorMessage: job.error,
+        walletAddress: oracleWallet.address,
+        createdAt: job.createdAt,
+    });
 
                 console.error(
                     `Job for DevTrust PR #${job.prId} failed permanently.`
@@ -1093,6 +1348,20 @@ async function initializeDatabase() {
         );
     `);
 
+await pool.query(`
+        CREATE TABLE IF NOT EXISTS blockchain_transactions (
+            id SERIAL PRIMARY KEY,
+            pr_id INTEGER,
+            job_type VARCHAR(100) NOT NULL,
+            tx_hash VARCHAR(66),
+            status VARCHAR(50) NOT NULL DEFAULT 'PENDING',
+            error_message TEXT,
+            wallet_address VARCHAR(42),
+            block_number BIGINT,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            confirmed_at TIMESTAMPTZ
+        );
+    `);
     console.log("PostgreSQL database initialized.");
 }
 

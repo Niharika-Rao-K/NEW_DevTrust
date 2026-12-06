@@ -20,7 +20,19 @@ import {
   TrendingUp,
   Clock,
 } from "lucide-react";
-import { useStake, useStakeCustomAmount, useIsStaked, useStakeAmount, useTotalRecords, usePRBasic, usePRStaking, useTestingEligibility, useStakeOnPR,  } from "./hooks";
+import {
+  useStake,
+  useStakeCustomAmount,
+  useIsStaked,
+  useStakeAmount,
+  useTotalRecords,
+  usePRBasic,
+  usePRStaking,
+  useTestingEligibility,
+  useStakeOnPR,
+  useAllPRs,
+  useReview,
+} from "./hooks";
 import { ConnectWalletButton } from "./ConnectWalletButton";
 import { ContributionFeed } from "./ContributionFeed";
 import { BACKEND_URL, MIN_STAKE_ETH } from "./constants";
@@ -1334,673 +1346,1074 @@ function MyStakesPanel({ githubId }: { githubId: string }) {
 }
 
 // ─── DevTrust v3 Live Reviewer Staking Demo ────────────────────────────────
+interface V3ReviewerRecord {
+  prId: bigint;
+  repository: string;
+  prNumber: bigint;
+  prUrl: string;
+  developer: string;
+  company: string;
+  developerStake: bigint;
+  reviewerRewardPool: bigint;
+  totalReviewerStake: bigint;
+  reviewerCount: bigint;
+  totalApproveStake: bigint;
+  totalRejectStake: bigint;
+  minimumStake: bigint;
+  testingEligible: boolean;
+  statusCode: number;
+  statusLabel: string;
+  mergedAt: bigint;
+  challengeDeadline: bigint;
+  settled: boolean;
+  mergeCommit: string;
+}
 
-function V3ReviewerStakeCard() {
-  const DEMO_PR_ID = 2n;
+function V3ReviewerPRCard({
+  pr,
+  address,
+  stakeAmount,
+  setStakeAmount,
+  isStaking,
+  activePR,
+  selectedVote,
+  onStake,
+}: {
+  pr: V3ReviewerRecord;
+  address?: `0x${string}`;
+  stakeAmount: string;
+  setStakeAmount: (value: string) => void;
+  isStaking: boolean;
+  activePR: string | null;
+  selectedVote: boolean | undefined;
+  onStake: (prId: bigint, approveVote: boolean) => void;
+}) {
+ const { isConnected } = useAccount();
 
-  const { address, isConnected } = useAccount();
+  const { data: review, isLoading: reviewLoading, refetch: refetchReview } =
+    useReview(pr.prId, address);
 
-  const {
-    data: prBasic,
-    refetch: refetchPRBasic,
-  } = usePRBasic(DEMO_PR_ID);
+  const hasOwnReview = Boolean(review?.[4]);
 
-  const {
-    data: prStaking,
-    refetch: refetchPRStaking,
-  } = usePRStaking(DEMO_PR_ID);
+  const ownStake = review?.[1] ?? 0n;
+  const ownVote = review?.[2] ?? false;
+  const ownSettled = review?.[3] ?? false;
 
-  const {
-    data: eligibility,
-    refetch: refetchEligibility,
-  } = useTestingEligibility(DEMO_PR_ID);
+  const isActive = activePR === pr.prId.toString();
+const canReview =
+  isConnected &&
+  Boolean(address) &&
+  pr.statusCode === 1 &&
+  pr.company !== "0x0000000000000000000000000000000000000000" &&
+  !hasOwnReview;
 
-  const {
-    stakeOnPR,
-    isPending,
-    isConfirming,
-    isSuccess,
-    error,
-    hash,
-  } = useStakeOnPR();
+  const companyApproved = pr.statusCode === 3;
+  const companyRejected = pr.statusCode === 4;
 
-  const refresh = async () => {
-    await Promise.all([
-      refetchPRBasic(),
-      refetchPRStaking(),
-      refetchEligibility(),
-    ]);
-  };
+  const reviewerCorrect =
+    ownSettled &&
+    ((companyApproved && ownVote) ||
+      (companyRejected && !ownVote));
+
+  const reviewerIncorrect =
+    ownSettled &&
+    ((companyApproved && !ownVote) ||
+      (companyRejected && ownVote));
+
+  const approveProgress =
+    pr.minimumStake > 0n
+      ? Math.min(
+          Number(pr.totalApproveStake) /
+            Number(pr.minimumStake),
+          1
+        )
+      : 0;
 
   useEffect(() => {
-    if (isSuccess) {
-      refresh();
+    if (!isStaking) {
+      refetchReview();
     }
-  }, [isSuccess]);
-
-  const repository = prBasic?.[1] as string | undefined;
-  const prNumber = prBasic?.[2] as bigint | undefined;
-  const prUrl = prBasic?.[3] as string | undefined;
-  const developer = prBasic?.[4] as string | undefined;
-  const company = prBasic?.[5] as string | undefined;
-
-  const developerStake = prStaking?.[0] as bigint | undefined;
-  const reviewerRewardPool = prStaking?.[1] as bigint | undefined;
-  const totalReviewerStake = prStaking?.[2] as bigint | undefined;
-  const reviewerCount = prStaking?.[3] as bigint | undefined;
-
-  const totalStake = eligibility?.[0] as bigint | undefined;
-  const minimumStake = eligibility?.[1] as bigint | undefined;
-  const testingEligible = eligibility?.[2] as boolean | undefined;
-
-  const thresholdReached =
-    totalStake !== undefined &&
-    minimumStake !== undefined &&
-    totalStake >= minimumStake;
-
-  const stakeAmount = minimumStake
-    ? formatEther(minimumStake)
-    : "0.001";
-
-  const handleStake = async (approveVote: boolean) => {
-    if (!isConnected || !address) return;
-
-   stakeOnPR(
-        DEMO_PR_ID,
-        approveVote,
-        stakeAmount
-      );
-    };
+  }, [isStaking, refetchReview]);
 
   return (
     <div
-      className="rounded-2xl p-5 mb-6"
+      className="rounded-2xl p-5"
       style={{
-        background: "rgba(0,240,255,0.04)",
-        border: "1px solid rgba(0,240,255,0.22)",
+        background: "rgba(255,255,255,0.025)",
+        border: "1px solid rgba(255,255,255,0.08)",
       }}
     >
-      <div className="flex items-start justify-between gap-4 mb-5">
+      {/* PR header */}
+      <div className="flex items-start justify-between gap-4 mb-4">
         <div>
-          <div className="flex items-center gap-2 mb-1">
-            <span
-              className="px-2 py-1 rounded-md text-[10px] font-bold uppercase tracking-wider"
-              style={{
-                background: "rgba(0,240,255,0.12)",
-                color: "#00f0ff",
-              }}
-            >
-              DevTrust v3
+          <div className="flex items-center gap-2 flex-wrap">
+            <span className="text-lg font-bold text-white">
+              GitHub PR #{pr.prNumber.toString()}
             </span>
 
             <span className="text-[10px] text-gray-500">
-              LIVE ON SEPOLIA
+              DevTrust Record #{pr.prId.toString()}
             </span>
           </div>
 
-          <h3
-            className="font-bold text-white text-lg"
-            style={{ fontFamily: "var(--font-display)" }}
-          >
-            Reviewer Staking
-          </h3>
-
-          <p className="text-xs text-gray-500 mt-1">
-            Reviewer-backed threshold for company testing
-          </p>
+          <div className="text-sm text-gray-300 mt-1">
+            {pr.repository}
+          </div>
         </div>
 
         <div
-          className={`px-3 py-1.5 rounded-full text-xs font-semibold ${
-            testingEligible
-              ? "text-green-300"
-              : "text-yellow-300"
+          className={`px-3 py-1.5 rounded-full text-[10px] font-semibold ${
+            pr.statusLabel === "SETTLED"
+              ? "text-green-300 bg-green-500/10 border border-green-500/20"
+              : pr.statusLabel === "APPROVED"
+                ? "text-green-300 bg-green-500/10 border border-green-500/20"
+                : pr.statusLabel === "REJECTED"
+                  ? "text-red-300 bg-red-500/10 border border-red-500/20"
+                  : "text-yellow-300 bg-yellow-500/10 border border-yellow-500/20"
           }`}
-          style={{
-            background: testingEligible
-              ? "rgba(34,197,94,0.10)"
-              : "rgba(251,191,36,0.10)",
-          }}
         >
-          {testingEligible
-            ? "✓ Eligible for testing"
-            : "Waiting for reviewer stake"}
+          {pr.statusLabel}
         </div>
       </div>
 
-      {/* PR information */}
-      <div className="grid sm:grid-cols-2 gap-3 mb-5">
+      {/* GitHub link */}
+      <div className="mb-4">
+        <a
+          href={pr.prUrl}
+          target="_blank"
+          rel="noreferrer"
+          className="text-[11px] text-[#00f0ff] hover:underline"
+        >
+          View GitHub PR →
+        </a>
+      </div>
+
+      {/* Reviewer statistics */}
+      <div className="grid sm:grid-cols-4 gap-3 mb-4">
+
         <div
           className="rounded-xl p-3"
           style={{
             background: "rgba(255,255,255,0.035)",
-            border: "1px solid rgba(255,255,255,0.07)",
+            border: "1px solid rgba(255,255,255,0.06)",
           }}
         >
-          <div className="text-[10px] text-gray-500 uppercase tracking-wider mb-1">
-            Pull Request
+          <div className="text-[10px] text-gray-500 uppercase tracking-wider">
+            Approve Stake
           </div>
 
-          <div className="text-sm text-white font-medium">
-            {repository || "Loading repository…"}
+          <div className="text-sm text-green-300 font-semibold mt-1">
+            {formatEther(pr.totalApproveStake)} ETH
           </div>
-
-          {prNumber !== undefined && (
-            <div className="text-xs text-[#00f0ff] mt-1">
-              PR #{prNumber.toString()}
-            </div>
-          )}
-
-          {prUrl && (
-            <a
-              href={prUrl}
-              target="_blank"
-              rel="noreferrer"
-              className="text-[11px] text-gray-500 hover:text-[#00f0ff] mt-1 inline-block"
-            >
-              View GitHub PR →
-            </a>
-          )}
         </div>
 
         <div
           className="rounded-xl p-3"
           style={{
             background: "rgba(255,255,255,0.035)",
-            border: "1px solid rgba(255,255,255,0.07)",
+            border: "1px solid rgba(255,255,255,0.06)",
           }}
         >
-          <div className="text-[10px] text-gray-500 uppercase tracking-wider mb-1">
-            Reviewer Threshold
+          <div className="text-[10px] text-gray-500 uppercase tracking-wider">
+            Reject Stake
           </div>
 
-          <div className="text-lg text-white font-bold">
-            {minimumStake !== undefined
-              ? `${formatEther(minimumStake)} ETH`
-              : "Loading…"}
-          </div>
-
-          <div className="text-[11px] text-gray-500 mt-1">
-            Minimum total reviewer stake
+          <div className="text-sm text-red-300 font-semibold mt-1">
+            {formatEther(pr.totalRejectStake)} ETH
           </div>
         </div>
+
+        <div
+          className="rounded-xl p-3"
+          style={{
+            background: "rgba(255,255,255,0.035)",
+            border: "1px solid rgba(255,255,255,0.06)",
+          }}
+        >
+          <div className="text-[10px] text-gray-500 uppercase tracking-wider">
+            Total Reviewer Stake
+          </div>
+
+          <div className="text-sm text-white font-semibold mt-1">
+            {formatEther(pr.totalReviewerStake)} ETH
+          </div>
+        </div>
+
+        <div
+          className="rounded-xl p-3"
+          style={{
+            background: "rgba(255,255,255,0.035)",
+            border: "1px solid rgba(255,255,255,0.06)",
+          }}
+        >
+          <div className="text-[10px] text-gray-500 uppercase tracking-wider">
+            Reviewers
+          </div>
+
+          <div className="text-sm text-white font-semibold mt-1">
+            {pr.reviewerCount.toString()}
+          </div>
+        </div>
+
       </div>
 
-      {/* Staking progress */}
+      {/* Company testing threshold */}
       <div
-        className="rounded-xl p-4 mb-5"
+        className="rounded-xl p-4 mb-4"
         style={{
-          background: "rgba(255,255,255,0.025)",
-          border: "1px solid rgba(255,255,255,0.07)",
+          background: pr.testingEligible
+            ? "rgba(34,197,94,0.05)"
+            : "rgba(251,191,36,0.05)",
+          border: pr.testingEligible
+            ? "1px solid rgba(34,197,94,0.14)"
+            : "1px solid rgba(251,191,36,0.14)",
         }}
       >
-        <div className="flex items-center justify-between mb-2">
-          <span className="text-xs text-gray-400">
-            Reviewer-backed stake
+        <div className="flex items-center justify-between gap-3 mb-3">
+          <div>
+            <div className="text-xs font-semibold text-white">
+              Company Testing Threshold
+            </div>
+
+            <div className="text-[10px] text-gray-500 mt-1">
+              Approve-side reviewer stake required for company
+              consideration.
+            </div>
+          </div>
+
+          <div
+            className={`px-2.5 py-1 rounded-full text-[10px] font-semibold ${
+              pr.testingEligible
+                ? "text-green-300 bg-green-500/10"
+                : "text-yellow-300 bg-yellow-500/10"
+            }`}
+          >
+            {pr.testingEligible ? "ELIGIBLE" : "WAITING"}
+          </div>
+        </div>
+
+        <div className="flex items-center justify-between text-[10px] mb-1.5">
+          <span className="text-gray-500">
+            Approve stake progress
           </span>
 
-          <span className="text-xs text-white font-semibold">
-            {totalStake !== undefined
-              ? `${formatEther(totalStake)} ETH`
-              : "0 ETH"}
-            {" / "}
-            {minimumStake !== undefined
-              ? `${formatEther(minimumStake)} ETH`
-              : "0.001 ETH"}
+          <span
+            className={
+              pr.testingEligible
+                ? "text-green-300"
+                : "text-gray-400"
+            }
+          >
+            {formatEther(pr.totalApproveStake)} /{" "}
+            {formatEther(pr.minimumStake)} ETH
           </span>
         </div>
 
-        <div className="h-2 rounded-full bg-white/5 overflow-hidden">
+        <div
+          className="h-1.5 rounded-full overflow-hidden"
+          style={{
+            background: "rgba(255,255,255,0.07)",
+          }}
+        >
           <div
             className="h-full rounded-full transition-all duration-500"
             style={{
-              width:
-                minimumStake && minimumStake > 0n && totalStake !== undefined
-                  ? `${Math.min(
-                      100,
-                      Number((totalStake * 100n) / minimumStake)
-                    )}%`
-                  : "0%",
-              background: "#00f0ff",
+              width: `${approveProgress * 100}%`,
+              background: pr.testingEligible
+                ? "linear-gradient(90deg,#10b981,#00f0ff)"
+                : "linear-gradient(90deg,#8b5cf6,#6366f1)",
             }}
           />
         </div>
 
-        <div className="flex justify-between mt-2 text-[10px] text-gray-500">
-          <span>
-            {reviewerCount !== undefined
-              ? `${reviewerCount.toString()} reviewer(s)`
-              : "Loading reviewers…"}
-          </span>
-
-          <span>
-            {thresholdReached
-              ? "Threshold reached"
-              : "Threshold not reached"}
-          </span>
+        <div className="text-[10px] text-gray-600 mt-2">
+          Reject stake is displayed as a negative signal but does
+          not contribute to this threshold.
         </div>
       </div>
 
-      {/* Lifecycle explanation */}
+      {/* Own review */}
+      {reviewLoading ? (
+        <div
+          className="rounded-xl p-4 mb-4 text-xs text-gray-500"
+          style={{
+            background: "rgba(255,255,255,0.02)",
+            border: "1px solid rgba(255,255,255,0.06)",
+          }}
+        >
+          Checking your review for this contribution...
+        </div>
+      ) : hasOwnReview ? (
+        <div
+          className="rounded-xl p-4 mb-4"
+          style={{
+            background: ownVote
+              ? "rgba(34,197,94,0.05)"
+              : "rgba(239,68,68,0.05)",
+            border: ownVote
+              ? "1px solid rgba(34,197,94,0.16)"
+              : "1px solid rgba(239,68,68,0.16)",
+          }}
+        >
+          <div className="flex items-center justify-between gap-3 mb-3">
+            <div>
+              <div className="text-xs font-semibold text-white">
+                Your Review
+              </div>
+
+              <div className="text-[10px] text-gray-500 mt-1">
+                Your reviewer position is stored on-chain.
+              </div>
+            </div>
+
+            <span
+              className={`px-2.5 py-1 rounded-full text-[10px] font-semibold ${
+                ownVote
+                  ? "text-green-300 bg-green-500/10"
+                  : "text-red-300 bg-red-500/10"
+              }`}
+            >
+              {ownVote ? "APPROVE" : "REJECT"}
+            </span>
+          </div>
+
+          <div className="grid sm:grid-cols-2 gap-3">
+            <div>
+              <div className="text-[10px] text-gray-500">
+                Your stake
+              </div>
+
+              <div className="text-sm font-semibold text-white mt-1">
+                {formatEther(ownStake)} ETH
+              </div>
+            </div>
+
+            <div>
+              <div className="text-[10px] text-gray-500">
+                Review status
+              </div>
+
+              <div className="text-sm font-semibold text-white mt-1">
+                {ownSettled ? "Settled" : "Awaiting company decision"}
+              </div>
+            </div>
+          </div>
+
+          {/* Settlement outcome */}
+          {ownSettled && reviewerCorrect && (
+            <div
+              className="mt-4 px-3 py-3 rounded-lg text-xs text-green-300"
+              style={{
+                background: "rgba(34,197,94,0.08)",
+                border: "1px solid rgba(34,197,94,0.18)",
+              }}
+            >
+              Your review matched the company's final decision.
+              Your reviewer stake was returned and you received
+              your share of the company-funded reviewer reward
+              pool.
+            </div>
+          )}
+
+          {ownSettled && reviewerIncorrect && (
+            <div
+              className="mt-4 px-3 py-3 rounded-lg text-xs text-red-300"
+              style={{
+                background: "rgba(239,68,68,0.08)",
+                border: "1px solid rgba(239,68,68,0.18)",
+              }}
+            >
+              Your review did not match the company's final
+              decision. Your reviewer stake was slashed according
+              to the protocol rules.
+            </div>
+          )}
+
+          {ownSettled && !reviewerCorrect && !reviewerIncorrect && (
+            <div
+              className="mt-4 px-3 py-3 rounded-lg text-xs text-gray-400"
+              style={{
+                background: "rgba(255,255,255,0.03)",
+                border: "1px solid rgba(255,255,255,0.06)",
+              }}
+            >
+              Your review has been settled on-chain.
+            </div>
+          )}
+        </div>
+      ) : (
+        /* Submit review */
+        <div
+          className="rounded-xl p-4 mb-4"
+          style={{
+            background: "rgba(0,240,255,0.025)",
+            border: "1px solid rgba(0,240,255,0.12)",
+          }}
+        >
+          <div className="flex items-start justify-between gap-4 mb-4">
+            <div>
+              <div className="text-xs font-semibold text-white">
+                Submit your review
+              </div>
+
+              <div className="text-[10px] text-gray-500 mt-1">
+                Stake ETH behind your assessment of this
+                contribution. Your vote and stake are recorded
+                on-chain.
+              </div>
+            </div>
+
+            <div className="text-[10px] text-gray-500 whitespace-nowrap">
+              Min. 0.001 ETH
+            </div>
+          </div>
+
+          <div className="relative mb-4">
+            <input
+              type="number"
+              min="0.001"
+              step="0.001"
+              value={stakeAmount}
+              onChange={(event) =>
+                setStakeAmount(event.target.value)
+              }
+              disabled={isActive || !canReview}
+              className="w-full bg-black/20 border border-white/10 rounded-xl px-4 py-3 pr-16 text-sm text-white outline-none focus:border-[#00f0ff]/50 transition-colors"
+            />
+
+            <span className="absolute right-4 top-1/2 -translate-y-1/2 text-xs text-gray-500">
+              ETH
+            </span>
+          </div>
+
+          {!address && (
+            <div className="text-xs text-yellow-300 mb-4">
+              Connect your wallet before submitting a review.
+            </div>
+          )}
+{address && pr.statusCode !== 1 && (
+  <div className="text-xs text-yellow-300 mb-4">
+    This contribution is no longer open for new reviewer stakes.
+  </div>
+)}
+
+{address &&
+  pr.statusCode === 1 &&
+  pr.company === "0x0000000000000000000000000000000000000000" && (
+    <div className="text-xs text-yellow-300 mb-4">
+      The company/maintainer has not configured this contribution
+      yet. Reviewer staking will open after configuration.
+    </div>
+  )}
+
+          <div className="grid sm:grid-cols-2 gap-3">
+
+{address && pr.statusCode !== 1 && (
+  <div className="text-xs text-yellow-300 mb-4">
+    This contribution is no longer open for new reviewer stakes.
+  </div>
+)}
+
+{address &&
+  pr.statusCode === 1 &&
+  pr.company === "0x0000000000000000000000000000000000000000" && (
+    <div className="text-xs text-yellow-300 mb-4">
+      The company/maintainer has not configured this contribution
+      yet. Reviewer staking will open after configuration.
+    </div>
+  )}
+
+            <button
+              type="button"
+              onClick={() => onStake(pr.prId, true)}
+              disabled={
+                isActive ||
+                isStaking ||
+                !canReview
+              }
+              className="rounded-xl px-4 py-3 text-sm font-semibold text-green-300 bg-green-500/10 border border-green-500/20 hover:bg-green-500/15 disabled:opacity-50 disabled:cursor-not-allowed transition-all"
+            >
+              {isActive && selectedVote === true ? (
+                <span className="flex items-center justify-center gap-2">
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                  Processing...
+                </span>
+              ) : (
+                <>
+                  <CheckCircle className="w-4 h-4 inline mr-1.5" />
+                  Approve & Stake
+                </>
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => onStake(pr.prId, false)}
+              disabled={
+                isActive ||
+                isStaking ||
+                !canReview
+              }
+              className="rounded-xl px-4 py-3 text-sm font-semibold text-red-300 bg-red-500/10 border border-red-500/20 hover:bg-red-500/15 disabled:opacity-50 disabled:cursor-not-allowed transition-all"
+            >
+              {isActive && selectedVote === false ? (
+                <span className="flex items-center justify-center gap-2">
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                  Processing...
+                </span>
+              ) : (
+                <>
+                  <AlertCircle className="w-4 h-4 inline mr-1.5" />
+                  Reject & Stake
+                </>
+              )}
+            </button>
+
+          </div>
+
+          <div className="text-[10px] text-gray-600 mt-3">
+            The threshold is a total approve-side stake required
+            for company testing eligibility. It is not an amount
+            you must personally stake.
+          </div>
+        </div>
+      )}
+
+      {/* Lifecycle */}
       <div
-        className="rounded-xl p-4 mb-5"
+        className="rounded-xl p-4 mb-4"
         style={{
-          background: testingEligible
-            ? "rgba(34,197,94,0.06)"
-            : "rgba(251,191,36,0.05)",
-          border: testingEligible
-            ? "1px solid rgba(34,197,94,0.18)"
-            : "1px solid rgba(251,191,36,0.15)",
+          background: "rgba(255,255,255,0.02)",
+          border: "1px solid rgba(255,255,255,0.06)",
         }}
       >
-        <div className="text-xs font-semibold text-white mb-2">
-          Current lifecycle
+        <div className="text-xs font-semibold text-white mb-3">
+          Contribution lifecycle
         </div>
 
-        <div className="space-y-1.5 text-[11px]">
-          <div className="flex items-center gap-2">
-            <span className="text-green-400">✓</span>
-            <span className="text-gray-300">
-              Developer registered the contribution
-            </span>
-          </div>
+        <div className="grid sm:grid-cols-2 gap-y-2 text-[11px]">
 
           <div className="flex items-center gap-2">
             <span
               className={
-                thresholdReached
-                  ? "text-green-400"
-                  : "text-yellow-400"
-              }
-            >
-              {thresholdReached ? "✓" : "●"}
-            </span>
-            <span className="text-gray-300">
-              Reviewer stake threshold{" "}
-              {thresholdReached ? "reached" : "not yet reached"}
-            </span>
-          </div>
-
-          <div className="flex items-center gap-2">
-            <span
-              className={
-                testingEligible
+                pr.statusCode >= 1
                   ? "text-green-400"
                   : "text-gray-600"
               }
             >
-              {testingEligible ? "✓" : "○"}
+              {pr.statusCode >= 1 ? "✓" : "○"}
             </span>
+
+            <span className="text-gray-300">
+              Developer registered contribution
+            </span>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <span
+              className={
+                pr.totalApproveStake >= pr.minimumStake &&
+                pr.minimumStake > 0n
+                  ? "text-green-400"
+                  : "text-gray-600"
+              }
+            >
+              {pr.totalApproveStake >= pr.minimumStake &&
+              pr.minimumStake > 0n
+                ? "✓"
+                : "○"}
+            </span>
+
+            <span className="text-gray-300">
+              Approve stake threshold reached
+            </span>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <span
+              className={
+                pr.testingEligible
+                  ? "text-green-400"
+                  : "text-gray-600"
+              }
+            >
+              {pr.testingEligible ? "✓" : "○"}
+            </span>
+
             <span className="text-gray-300">
               Eligible for company testing
             </span>
           </div>
 
           <div className="flex items-center gap-2">
-            <span className="text-gray-600">○</span>
-            <span className="text-gray-500">
-              GitHub merge verification
+            <span
+              className={
+                pr.statusCode >= 2
+                  ? "text-green-400"
+                  : "text-gray-600"
+              }
+            >
+              {pr.statusCode >= 2 ? "✓" : "○"}
+            </span>
+
+            <span className="text-gray-300">
+              GitHub merge verified
             </span>
           </div>
 
           <div className="flex items-center gap-2">
-            <span className="text-gray-600">○</span>
-            <span className="text-gray-500">
-              Challenge period and final settlement
+            <span
+              className={
+                pr.statusCode >= 3
+                  ? "text-green-400"
+                  : "text-gray-600"
+              }
+            >
+              {pr.statusCode >= 3 ? "✓" : "○"}
+            </span>
+
+            <span className="text-gray-300">
+              Company decision recorded
             </span>
           </div>
+
+          <div className="flex items-center gap-2">
+            <span
+              className={
+                pr.settled
+                  ? "text-green-400"
+                  : "text-gray-600"
+              }
+            >
+              {pr.settled ? "✓" : "○"}
+            </span>
+
+            <span className="text-gray-300">
+              Settlement completed
+            </span>
+          </div>
+
         </div>
       </div>
 
-      {/* Connected wallet */}
-      <div className="mb-4">
-        <div className="text-[10px] text-gray-500 uppercase tracking-wider mb-1">
-          Connected reviewer wallet
-        </div>
+      {/* Merge commit */}
+      {pr.mergeCommit && (
+        <div className="mb-4">
+          <div className="text-[10px] text-gray-500 uppercase tracking-wider mb-1">
+            Verified merge commit
+          </div>
 
-        <div className="text-xs text-gray-300 font-mono">
-          {address
-            ? `${address.slice(0, 8)}...${address.slice(-6)}`
-            : "Wallet not connected"}
-        </div>
-      </div>
-
-      {/* Buttons */}
-      {!isConnected ? (
-        <div
-          className="px-4 py-3 rounded-xl text-xs text-yellow-300"
-          style={{
-            background: "rgba(251,191,36,0.07)",
-            border: "1px solid rgba(251,191,36,0.18)",
-          }}
-        >
-          Connect Wallet 2 to participate as a reviewer.
-        </div>
-      ) : testingEligible ? (
-        <div
-          className="px-4 py-3 rounded-xl text-xs text-green-300"
-          style={{
-            background: "rgba(34,197,94,0.07)",
-            border: "1px solid rgba(34,197,94,0.18)",
-          }}
-        >
-          ✓ The minimum reviewer stake has been reached. This PR is now
-          eligible for company testing.
-        </div>
-      ) : (
-        <div className="grid sm:grid-cols-2 gap-3">
-          <button
-            onClick={() => handleStake(true)}
-            disabled={isPending || isConfirming}
-            className="px-4 py-3 rounded-xl text-sm font-semibold text-white transition disabled:opacity-50"
-            style={{
-              background: "rgba(34,197,94,0.14)",
-              border: "1px solid rgba(34,197,94,0.3)",
-            }}
-          >
-            {isPending || isConfirming
-              ? "Confirming…"
-              : `Approve & Stake ${stakeAmount} ETH`}
-          </button>
-
-          <button
-            onClick={() => handleStake(false)}
-            disabled={isPending || isConfirming}
-            className="px-4 py-3 rounded-xl text-sm font-semibold text-white transition disabled:opacity-50"
-            style={{
-              background: "rgba(239,68,68,0.10)",
-              border: "1px solid rgba(239,68,68,0.25)",
-            }}
-          >
-            {isPending || isConfirming
-              ? "Confirming…"
-              : `Reject & Stake ${stakeAmount} ETH`}
-          </button>
+          <div className="text-[10px] text-gray-400 font-mono break-all">
+            {pr.mergeCommit}
+          </div>
         </div>
       )}
 
-      {/* Transaction information */}
-      {hash && (
-        <div className="mt-4 text-[10px] text-gray-500 break-all">
-          Transaction:{" "}
-          <span className="text-[#00f0ff]">{hash}</span>
-        </div>
-      )}
-
-      {error && (
-        <div
-          className="mt-4 px-3 py-2 rounded-lg text-xs text-red-300"
-          style={{
-            background: "rgba(239,68,68,0.08)",
-            border: "1px solid rgba(239,68,68,0.18)",
-          }}
-        >
-          Transaction failed. The contract rejected the staking request.
-        </div>
-      )}
-
-      <div className="mt-4 text-[10px] text-gray-600">
+      {/* Supporting information */}
+      <div className="text-[10px] text-gray-600">
         Developer stake:{" "}
-        {developerStake !== undefined
-          ? `${formatEther(developerStake)} ETH`
-          : "—"}
+        {formatEther(pr.developerStake)} ETH
         {" · "}
         Reviewer reward pool:{" "}
-        {reviewerRewardPool !== undefined
-          ? `${formatEther(reviewerRewardPool)} ETH`
-          : "—"}
-        {developer && (
-          <>
-            {" · "}Developer: {developer.slice(0, 6)}...{developer.slice(-4)}
-          </>
-        )}
-        {company && (
-          <>
-            {" · "}Company: {company.slice(0, 6)}...{company.slice(-4)}
-          </>
-        )}
+        {formatEther(pr.reviewerRewardPool)} ETH
+        {" · "}
+        Developer:{" "}
+        {pr.developer.slice(0, 6)}...
+        {pr.developer.slice(-4)}
+        {" · "}
+        Company:{" "}
+        {pr.company === "0x0000000000000000000000000000000000000000"
+          ? "Not configured"
+          : `${pr.company.slice(0, 6)}...${pr.company.slice(-4)}`}
       </div>
     </div>
   );
 }
 
-function ReviewerPage() {
-  const [search, setSearch] = useState("");
-  const [projects, setProjects] = useState<ProjectData[]>(MOCK_PROJECTS_FALLBACK);
-  const [isSearching, setIsSearching] = useState(false);
-  const [searchError, setSearchError] = useState("");
-  const [stakeTarget, setStakeTarget] = useState<ProjectData | null>(null);
-  const { data: isStaked, refetch: refetchIsStaked } = useIsStaked();
-  const { isConnected } = useAccount();
-  const { user } = useGitHubAuth();
+function V3ReviewerStakeCard() {
+  const { address, isConnected } = useAccount();
+
+  const {
+    data,
+    isLoading,
+    isError,
+    count,
+    refetch,
+  } = useAllPRs();
+
+  const {
+    stakeOnPR,
+    isLoading: isStaking,
+    isSuccess: stakeSuccess,
+    error: stakeError,
+  } = useStakeOnPR();
+
+  const [stakeAmounts, setStakeAmounts] = useState<
+    Record<string, string>
+  >({});
+
+  const [selectedVotes, setSelectedVotes] = useState<
+    Record<string, boolean | undefined>
+  >({});
+
+  const [activePR, setActivePR] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!search.trim()) {
-      setProjects(MOCK_PROJECTS_FALLBACK);
-      setSearchError("");
+    if (stakeSuccess) {
+      setActivePR(null);
+      refetch();
+    }
+  }, [stakeSuccess, refetch]);
+
+  const handleStake = (
+    prId: bigint,
+    approveVote: boolean
+  ) => {
+    if (!isConnected || !address) {
       return;
     }
 
-    const timer = setTimeout(async () => {
-      setIsSearching(true);
-      setSearchError("");
+    const key = prId.toString();
+    const amount = stakeAmounts[key] || "0.001";
 
-      try {
-        const res = await fetch(
-          `https://api.github.com/search/repositories?q=${encodeURIComponent(search)}&sort=stars&order=desc&per_page=8`,
-          { headers: { Accept: "application/vnd.github+json" } }
-        );
+    const parsedAmount = Number(amount);
 
-        if (res.status === 403) {
-          setSearchError("GitHub rate limit reached. Try again in a minute.");
-          setIsSearching(false);
-          return;
-        }
+    if (
+      !Number.isFinite(parsedAmount) ||
+      parsedAmount < 0.001
+    ) {
+      return;
+    }
 
-        const data = await res.json();
+    setActivePR(key);
 
-        const repos: ProjectData[] = (data.items ?? []).map(
-          (r: GitHubRepo) => ({
-            id: String(r.id),
-            name: r.full_name,
-            description: r.description ?? "No description provided.",
-            language: r.language ?? "Unknown",
-            openPRs: r.open_issues_count,
-            totalStaked: (Math.random() * 2).toFixed(3),
-            minStake: "0.001",
-            trustScore: Math.floor(70 + Math.random() * 30),
-            tags:
-              r.topics.slice(0, 3).length
-                ? r.topics.slice(0, 3)
-                : [r.language ?? "code"],
-            html_url: r.html_url,
-          })
-        );
+    setSelectedVotes((previous) => ({
+      ...previous,
+      [key]: approveVote,
+    }));
 
-        setProjects(repos);
-      } catch {
-        setSearchError("Could not reach GitHub API. Check your connection.");
-      } finally {
-        setIsSearching(false);
-      }
-    }, 500);
+    try {
+      stakeOnPR(
+        prId,
+        approveVote,
+        amount
+      );
+    } catch (error) {
+      console.error(
+        "Failed to stake on PR:",
+        error
+      );
+      setActivePR(null);
+    }
+  };
 
-    return () => clearTimeout(timer);
-  }, [search]);
+  if (isLoading) {
+    return (
+      <div
+        className="rounded-2xl p-6"
+        style={{
+          background: "rgba(255,255,255,0.025)",
+          border: "1px solid rgba(255,255,255,0.08)",
+        }}
+      >
+        <div className="flex items-center gap-3">
+          <Loader2 className="w-4 h-4 animate-spin text-[#00f0ff]" />
+          <span className="text-sm text-gray-400">
+            Loading DevTrust contributions...
+          </span>
+        </div>
+      </div>
+    );
+  }
 
+  if (isError) {
+    return (
+      <div
+        className="rounded-2xl p-6"
+        style={{
+          background: "rgba(239,68,68,0.05)",
+          border: "1px solid rgba(239,68,68,0.18)",
+        }}
+      >
+        <div className="text-sm text-red-300">
+          Could not load DevTrust contributions from the Sepolia
+          contract.
+        </div>
+      </div>
+    );
+  }
+
+  const records: V3ReviewerRecord[] = [];
+
+  for (let i = 0; i < count; i++) {
+    const base = i * 5;
+
+    const basic = data?.[base]?.result as
+      | readonly [
+          bigint,
+          string,
+          bigint,
+          string,
+          string,
+          string
+        ]
+      | undefined;
+
+    const staking = data?.[base + 1]?.result as
+      | readonly [
+          bigint,
+          bigint,
+          bigint,
+          bigint
+        ]
+      | undefined;
+
+    const eligibility = data?.[base + 2]?.result as
+      | readonly [
+          bigint,
+          bigint,
+          boolean
+        ]
+      | undefined;
+
+    const status = data?.[base + 3]?.result as
+      | readonly [
+          number | bigint,
+          bigint,
+          bigint,
+          bigint,
+          boolean
+        ]
+      | undefined;
+
+    const mergeInfo = data?.[base + 4]?.result as
+      | readonly [
+          string,
+          bigint,
+          string,
+          string
+        ]
+      | undefined;
+
+    if (!basic) continue;
+
+    const prId = basic[0];
+
+    const repository = basic[1];
+    const prNumber = basic[2];
+    const prUrl = basic[3];
+    const developer = basic[4];
+    const company = basic[5];
+
+    const developerStake =
+      staking?.[0] ?? 0n;
+
+    const reviewerRewardPool =
+      staking?.[1] ?? 0n;
+
+    const totalReviewerStake =
+      staking?.[2] ?? 0n;
+
+    const reviewerCount =
+      staking?.[3] ?? 0n;
+
+    /*
+     * V3 getTestingEligibility returns:
+     * totalApproveStake,
+     * minApprovalStake,
+     * testingEligible
+     */
+    const totalApproveStake =
+      eligibility?.[0] ?? 0n;
+
+    const minimumStake =
+      eligibility?.[1] ?? 0n;
+
+    const testingEligible =
+      eligibility?.[2] ?? false;
+
+    const totalRejectStake =
+      totalReviewerStake >= totalApproveStake
+        ? totalReviewerStake - totalApproveStake
+        : 0n;
+
+    const statusCode =
+      status !== undefined
+        ? Number(status[0])
+        : 0;
+
+    const statusLabels = [
+      "NONE",
+      "OPEN",
+      "MERGED",
+      "APPROVED",
+      "REJECTED",
+      "SETTLED",
+    ];
+
+    const statusLabel =
+      statusLabels[statusCode] ?? "UNKNOWN";
+
+    const mergedAt =
+      status?.[2] ?? 0n;
+
+    const challengeDeadline =
+      status?.[3] ?? 0n;
+
+    const settled =
+      status?.[4] ?? false;
+
+    const mergeCommit =
+      mergeInfo?.[3] ?? "";
+
+    records.push({
+      prId,
+      repository,
+      prNumber,
+      prUrl,
+      developer,
+      company,
+      developerStake,
+      reviewerRewardPool,
+      totalReviewerStake,
+      totalApproveStake,
+      totalRejectStake,
+      reviewerCount,
+      minimumStake,
+      testingEligible,
+      statusCode,
+      statusLabel,
+      mergedAt,
+      challengeDeadline,
+      settled,
+      mergeCommit,
+    });
+  }
+
+  return (
+    <div className="space-y-5">
+
+      {/* Header */}
+      <div
+        className="rounded-2xl p-5"
+        style={{
+          background: "rgba(255,255,255,0.025)",
+          border: "1px solid rgba(255,255,255,0.08)",
+        }}
+      >
+        <div className="flex items-start justify-between gap-4">
+          <div>
+            <div className="flex items-center gap-2 mb-1">
+              <div className="text-xs text-[#00f0ff] font-semibold uppercase tracking-wider">
+                DevTrust v3
+              </div>
+
+              <div className="px-2 py-0.5 rounded-full text-[9px] font-semibold text-green-300 bg-green-500/10 border border-green-500/20">
+                LIVE ON SEPOLIA
+              </div>
+            </div>
+
+            <h2 className="text-xl font-bold text-white">
+              Reviewer Dashboard
+            </h2>
+
+            <p className="text-xs text-gray-500 mt-1">
+              Review contributions by staking on an approval or
+              rejection.
+            </p>
+          </div>
+
+          <div className="px-3 py-1.5 rounded-full text-xs font-semibold text-white bg-white/5">
+            {records.length} contribution
+            {records.length === 1 ? "" : "s"}
+          </div>
+        </div>
+      </div>
+
+      {/* Wallet */}
+      <div
+        className="rounded-xl px-4 py-3"
+        style={{
+          background: "rgba(255,255,255,0.02)",
+          border: "1px solid rgba(255,255,255,0.06)",
+        }}
+      >
+        <div className="text-[10px] text-gray-500 uppercase tracking-wider mb-1">
+          Connected reviewer wallet
+        </div>
+
+        <div className="text-xs text-gray-300 font-mono">
+          {isConnected && address
+            ? `${address.slice(0, 8)}...${address.slice(-6)}`
+            : "Wallet not connected"}
+        </div>
+      </div>
+
+      {/* Transaction error */}
+      {stakeError && (
+        <div
+          className="rounded-xl p-4 text-sm text-red-300"
+          style={{
+            background: "rgba(239,68,68,0.05)",
+            border: "1px solid rgba(239,68,68,0.16)",
+          }}
+        >
+          {stakeError.message ||
+            "Reviewer staking transaction failed."}
+        </div>
+      )}
+
+      {/* PR list */}
+      {records.length === 0 ? (
+        <div
+          className="rounded-2xl p-6 text-center"
+          style={{
+            background: "rgba(255,255,255,0.025)",
+            border: "1px solid rgba(255,255,255,0.08)",
+          }}
+        >
+          <div className="text-sm text-gray-400">
+            No DevTrust contributions have been registered yet.
+          </div>
+        </div>
+      ) : (
+        <div className="space-y-4">
+          {records.map((pr) => {
+            const key = pr.prId.toString();
+
+            return (
+              <V3ReviewerPRCard
+                key={key}
+                pr={pr}
+                address={address}
+                stakeAmount={
+                  stakeAmounts[key] ?? "0.001"
+                }
+                setStakeAmount={(value) =>
+                  setStakeAmounts((previous) => ({
+                    ...previous,
+                    [key]: value,
+                  }))
+                }
+                isStaking={isStaking}
+                activePR={activePR}
+                selectedVote={selectedVotes[key]}
+                onStake={handleStake}
+              />
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
+  function ReviewerPage() {
   return (
     <div className="space-y-6">
 
       {/* ───────────── REAL DEVTRUST V3 DEMO ───────────── */}
       <V3ReviewerStakeCard />
 
-      {/* ───────────── EXISTING REVIEWER UI ───────────── */}
-
-      <div className="grid lg:grid-cols-2 gap-5">
-        <ReviewerStakeCard
-          onStakeSuccess={() => refetchIsStaked()}
-        />
-
-        <ManualEntryCard
-          isStaked={!!isStaked}
-          onStakeManual={(url) => {
-            if (user) {
-              saveStake(user.id, {
-                projectName: url,
-                projectId: `manual-${Date.now()}`,
-                amount: MIN_STAKE_ETH,
-                type: "manual",
-                url,
-                stakedAt: new Date().toISOString(),
-              });
-
-              addReviewerStakeToRegistry(url, {
-                githubId: user.id,
-                githubLogin: user.login,
-                amount: MIN_STAKE_ETH,
-              });
-            }
-          }}
-        />
-      </div>
-
-      <div>
-        <div className="flex items-center justify-between mb-4">
-          <div>
-            <h3
-              className="font-bold text-white"
-              style={{ fontFamily: "var(--font-display)" }}
-            >
-              Browse Active Projects
-            </h3>
-
-            <p className="text-xs text-gray-500 mt-0.5">
-              Projects open for reviewer staking
-            </p>
-          </div>
-
-          <div className="flex items-center gap-2">
-            <Eye className="w-4 h-4 text-gray-500" />
-
-            <span className="text-xs text-gray-500">
-              {isSearching
-                ? "Searching…"
-                : `${projects.length} projects`}
-            </span>
-          </div>
-        </div>
-
-        <div className="relative mb-4">
-          <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-gray-500" />
-
-          <input
-            type="text"
-            placeholder="Search GitHub repos"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            className="w-full pl-10 pr-4 py-2.5 rounded-xl text-sm text-white placeholder-white/30 focus:outline-none"
-            style={{
-              background: "rgba(255,255,255,0.04)",
-              border: "1px solid rgba(255,255,255,0.1)",
-            }}
-            onFocus={(e) =>
-              (e.target.style.borderColor =
-                "rgba(0,240,255,0.4)")
-            }
-            onBlur={(e) =>
-              (e.target.style.borderColor =
-                "rgba(255,255,255,0.1)")
-            }
-          />
-        </div>
-
-        {!isConnected && (
-          <div
-            className="flex items-center gap-2 px-4 py-3 rounded-xl mb-4 text-xs"
-            style={{
-              background: "rgba(0,240,255,0.06)",
-              border: "1px solid rgba(0,240,255,0.2)",
-            }}
-          >
-            <AlertCircle className="w-4 h-4 text-[#00f0ff]" />
-
-            <span className="text-[#00f0ff]">
-              Connect wallet and stake to stake on projects.
-            </span>
-          </div>
-        )}
-
-        {isConnected && !isStaked && (
-          <div
-            className="flex items-center gap-2 px-4 py-3 rounded-xl mb-4 text-xs"
-            style={{
-              background: "rgba(251,191,36,0.08)",
-              border: "1px solid rgba(251,191,36,0.25)",
-            }}
-          >
-            <AlertCircle className="w-4 h-4 text-yellow-400" />
-
-            <span className="text-yellow-300">
-              Become a reviewer first by staking above.
-            </span>
-          </div>
-        )}
-
-        {searchError && (
-          <div
-            className="flex items-center gap-2 px-4 py-3 rounded-xl mb-4 text-xs"
-            style={{
-              background: "rgba(239,68,68,0.08)",
-              border: "1px solid rgba(239,68,68,0.25)",
-            }}
-          >
-            <AlertCircle className="w-4 h-4 text-red-400" />
-
-            <span className="text-red-300">
-              {searchError}
-            </span>
-          </div>
-        )}
-
-        {isSearching && (
-          <div className="flex items-center justify-center py-12 gap-3 text-gray-400 text-sm">
-            <div className="w-4 h-4 border-2 border-[#00f0ff]/40 border-t-[#00f0ff] rounded-full animate-spin" />
-            Searching GitHub…
-          </div>
-        )}
-
-        {!isSearching &&
-          projects.length === 0 &&
-          search.trim() && (
-            <div className="text-center py-12 text-gray-500 text-sm">
-              No repositories found for "{search}".
-            </div>
-          )}
-
-        {!isSearching && (
-          <div className="grid sm:grid-cols-2 gap-4">
-            {projects.map((p) => (
-              <ProjectCard
-                key={p.id}
-                project={p}
-                isStaked={!!isStaked}
-                onStake={(proj) => setStakeTarget(proj)}
-              />
-            ))}
-          </div>
-        )}
-      </div>
-
-      {/* My Stakes */}
-      {user && <MyStakesPanel githubId={user.id} />}
-
-      {stakeTarget && (
-        <StakeOnProjectModal
-          project={stakeTarget}
-          onClose={() => setStakeTarget(null)}
-          githubId={user?.id}
-        />
-      )}
     </div>
   );
 }

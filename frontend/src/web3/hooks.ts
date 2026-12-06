@@ -1,7 +1,7 @@
-
 import {
   useAccount,
   useReadContract,
+  useReadContracts,
   useWriteContract,
   useWaitForTransactionReceipt,
 } from "wagmi";
@@ -26,7 +26,102 @@ export function useNextPRId() {
 }
 
 /**
+ * Read all registered DevTrust PR records.
+ *
+ * nextPRId is the ID that will be assigned to the next PR,
+ * so valid existing PR IDs are 1 through nextPRId - 1.
+ *
+ * For each PR we read:
+ * - basic PR information
+ * - staking information
+ * - testing eligibility
+ * - lifecycle status
+ * - merge information
+ *
+ * Reviewer-specific information is intentionally NOT included
+ * here. Use useReview(prId, reviewer) separately for that.
+ */
+export function useAllPRs() {
+  const {
+    data: nextPRId,
+    isLoading: isLoadingNextPRId,
+  } = useNextPRId();
+
+  const count =
+    nextPRId !== undefined && nextPRId > 0n
+      ? Number(nextPRId - 1n)
+      : 0;
+
+  const contracts = Array.from(
+    { length: count },
+    (_, index) => {
+      const prId = BigInt(index + 1);
+
+      return [
+        // 1. Basic PR information
+        {
+          address: CONTRACT_ADDRESS,
+          abi: CONTRACT_ABI,
+          functionName: "getPRBasic" as const,
+          args: [prId],
+        },
+
+        // 2. Staking information
+        {
+          address: CONTRACT_ADDRESS,
+          abi: CONTRACT_ABI,
+          functionName: "getPRStaking" as const,
+          args: [prId],
+        },
+
+        // 3. Testing eligibility
+        {
+          address: CONTRACT_ADDRESS,
+          abi: CONTRACT_ABI,
+          functionName: "getTestingEligibility" as const,
+          args: [prId],
+        },
+
+        // 4. PR lifecycle status
+        {
+          address: CONTRACT_ADDRESS,
+          abi: CONTRACT_ABI,
+          functionName: "getPRStatus" as const,
+          args: [prId],
+        },
+
+        // 5. Merge information
+        {
+          address: CONTRACT_ADDRESS,
+          abi: CONTRACT_ABI,
+          functionName: "getPRMergeInfo" as const,
+          args: [prId],
+        },
+      ];
+    }
+  ).flat();
+
+  const result = useReadContracts({
+    contracts,
+    query: {
+      enabled: count > 0,
+      refetchInterval: 5000,
+    },
+  });
+
+  return {
+    ...result,
+    nextPRId,
+    isLoadingNextPRId,
+    count,
+  };
+}
+
+/**
  * Read basic information about a PR.
+ *
+ * Returns:
+ * [id, repository, prNumber, prUrl, developer, company]
  */
 export function usePRBasic(prId: bigint | undefined) {
   return useReadContract({
@@ -44,9 +139,9 @@ export function usePRBasic(prId: bigint | undefined) {
 /**
  * Read PR staking information.
  *
- * Returns the existing v2-compatible four values:
+ * Returns:
  * - developer stake
- * - reviewer reward pool
+ * - company-funded reviewer reward pool
  * - total reviewer stake
  * - reviewer count
  */
@@ -64,11 +159,11 @@ export function usePRStaking(prId: bigint | undefined) {
 }
 
 /**
- * Read the company-defined minimum reviewer stake
+ * Read the company-defined minimum APPROVE stake
  * and whether the PR is eligible for company testing.
  *
  * Returns:
- * [minReviewerStake, testingEligible]
+ * [minApprovalStake, testingEligible]
  */
 export function usePRThreshold(prId: bigint | undefined) {
   return useReadContract({
@@ -87,7 +182,7 @@ export function usePRThreshold(prId: bigint | undefined) {
  * Read the complete testing eligibility state.
  *
  * Returns:
- * [totalReviewerStake, minReviewerStake, testingEligible]
+ * [totalApproveStake, minApprovalStake, testingEligible]
  */
 export function useTestingEligibility(prId: bigint | undefined) {
   return useReadContract({
@@ -105,11 +200,61 @@ export function useTestingEligibility(prId: bigint | undefined) {
 /**
  * Read whether a PR is eligible for company testing.
  */
-export function useIsEligibleForTesting(prId: bigint | undefined) {
+export function useIsEligibleForTesting(
+  prId: bigint | undefined
+) {
   return useReadContract({
     address: CONTRACT_ADDRESS,
     abi: CONTRACT_ABI,
     functionName: "isEligibleForTesting",
+    args: prId !== undefined ? [prId] : undefined,
+    query: {
+      enabled: prId !== undefined,
+      refetchInterval: 5000,
+    },
+  });
+}
+
+/**
+ * Read detailed PR information.
+ *
+ * Returns:
+ * - developer stake
+ * - reviewer reward pool
+ * - total reviewer stake
+ * - total approve stake
+ * - total reject stake
+ * - reviewer count
+ * - minimum approval stake
+ * - testing eligibility
+ */
+export function usePRDetails(prId: bigint | undefined) {
+  return useReadContract({
+    address: CONTRACT_ADDRESS,
+    abi: CONTRACT_ABI,
+    functionName: "getPRDetails",
+    args: prId !== undefined ? [prId] : undefined,
+    query: {
+      enabled: prId !== undefined,
+      refetchInterval: 5000,
+    },
+  });
+}
+
+/**
+ * Read reviewer vote totals for a PR.
+ *
+ * Returns:
+ * [totalApproveStake, totalRejectStake,
+ *  totalReviewerStake, reviewerCount]
+ */
+export function usePRReviewerVotes(
+  prId: bigint | undefined
+) {
+  return useReadContract({
+    address: CONTRACT_ADDRESS,
+    abi: CONTRACT_ABI,
+    functionName: "getPRReviewerVotes",
     args: prId !== undefined ? [prId] : undefined,
     query: {
       enabled: prId !== undefined,
@@ -144,8 +289,13 @@ export function usePRStatus(prId: bigint | undefined) {
 
 /**
  * Read merge and challenge information.
+ *
+ * Returns:
+ * [repository, prNumber, prUrl, mergeCommit]
  */
-export function usePRMergeInfo(prId: bigint | undefined) {
+export function usePRMergeInfo(
+  prId: bigint | undefined
+) {
   return useReadContract({
     address: CONTRACT_ADDRESS,
     abi: CONTRACT_ABI,
@@ -161,27 +311,27 @@ export function usePRMergeInfo(prId: bigint | undefined) {
 /**
  * Read a reviewer's review for a PR.
  *
- * If reviewer is not supplied, the connected wallet
- * is used automatically.
+ * reviewer must be a wallet address.
+ *
+ * Returns:
+ * [reviewer, stake, approveVote, settled, exists]
  */
 export function useReview(
   prId: bigint | undefined,
   reviewer?: `0x${string}`
 ) {
-  const { address } = useAccount();
-
-  const reviewerAddress = reviewer ?? address;
-
   return useReadContract({
     address: CONTRACT_ADDRESS,
     abi: CONTRACT_ABI,
     functionName: "getReview",
     args:
-      prId !== undefined && reviewerAddress
-        ? [prId, reviewerAddress]
+      prId !== undefined && reviewer
+        ? [prId, reviewer]
         : undefined,
     query: {
-      enabled: prId !== undefined && !!reviewerAddress,
+      enabled:
+        prId !== undefined &&
+        !!reviewer,
       refetchInterval: 5000,
     },
   });
@@ -190,7 +340,9 @@ export function useReview(
 /**
  * Read the number of reviewers who have staked on a PR.
  */
-export function useReviewerCount(prId: bigint | undefined) {
+export function useReviewerCount(
+  prId: bigint | undefined
+) {
   return useReadContract({
     address: CONTRACT_ADDRESS,
     abi: CONTRACT_ABI,
@@ -219,7 +371,9 @@ export function useReviewerAt(
         ? [prId, index]
         : undefined,
     query: {
-      enabled: prId !== undefined && index !== undefined,
+      enabled:
+        prId !== undefined &&
+        index !== undefined,
       refetchInterval: 5000,
     },
   });
@@ -227,19 +381,26 @@ export function useReviewerAt(
 
 /**
  * Read developer reputation.
+ *
+ * If no developer address is supplied, the connected
+ * wallet address is used.
  */
 export function useDeveloperReputation(
   developer?: `0x${string}`
 ) {
   const { address } = useAccount();
 
-  const developerAddress = developer ?? address;
+  const developerAddress =
+    developer ?? address;
 
   return useReadContract({
     address: CONTRACT_ADDRESS,
     abi: CONTRACT_ABI,
     functionName: "reputation",
-    args: developerAddress ? [developerAddress] : undefined,
+    args:
+      developerAddress
+        ? [developerAddress]
+        : undefined,
     query: {
       enabled: !!developerAddress,
       refetchInterval: 5000,
@@ -250,15 +411,19 @@ export function useDeveloperReputation(
 /**
  * Read SBT information by token ID.
  *
- * DevTrust v3 getSBTInfo() expects a token ID,
- * not a developer wallet address.
+ * DevTrust V3 getSBTInfo() expects a token ID.
  */
-export function useSBTInfo(tokenId?: bigint) {
+export function useSBTInfo(
+  tokenId?: bigint
+) {
   return useReadContract({
     address: CONTRACT_ADDRESS,
     abi: CONTRACT_ABI,
     functionName: "getSBTInfo",
-    args: tokenId !== undefined ? [tokenId] : undefined,
+    args:
+      tokenId !== undefined
+        ? [tokenId]
+        : undefined,
     query: {
       enabled: tokenId !== undefined,
       refetchInterval: 5000,
@@ -268,22 +433,23 @@ export function useSBTInfo(tokenId?: bigint) {
 
 /**
  * Read the token IDs owned by a developer.
- *
- * Useful if the v3 UI needs to display the developer's
- * Proof-of-Skill SBTs.
  */
 export function useDeveloperTokens(
   developer?: `0x${string}`
 ) {
   const { address } = useAccount();
 
-  const developerAddress = developer ?? address;
+  const developerAddress =
+    developer ?? address;
 
   return useReadContract({
     address: CONTRACT_ADDRESS,
     abi: CONTRACT_ABI,
     functionName: "getDeveloperTokens",
-    args: developerAddress ? [developerAddress] : undefined,
+    args:
+      developerAddress
+        ? [developerAddress]
+        : undefined,
     query: {
       enabled: !!developerAddress,
       refetchInterval: 5000,
@@ -296,18 +462,19 @@ export function useDeveloperTokens(
    ============================================================ */
 
 /**
- * Register a GitHub pull request on DevTrust v3.
+ * Register a GitHub pull request on DevTrust V3.
  *
- * Contract arguments:
+ * The developer provides only:
  * - repository
- * - prNumber
- * - prUrl
- * - company
- * - reviewerRewardPool
- * - minReviewerStake
+ * - PR number
+ * - PR URL
+ * - developer stake
  *
  * msg.value:
- * developerStake + reviewerRewardPool
+ * - developer stake only
+ *
+ * Company configuration happens separately through
+ * configurePR().
  */
 export function useRegisterPR() {
   const {
@@ -328,11 +495,18 @@ export function useRegisterPR() {
     repository: string,
     prNumber: bigint,
     prUrl: string,
-    company: `0x${string}`,
-    reviewerRewardPoolEth: string,
-    minReviewerStakeEth: string,
-    totalValueEth: string
+    developerStakeEth: string
   ) => {
+    const parsed =
+      parseFloat(developerStakeEth);
+
+    if (
+      Number.isNaN(parsed) ||
+      parsed <= 0
+    ) {
+      return;
+    }
+
     writeContract({
       address: CONTRACT_ADDRESS,
       abi: CONTRACT_ABI,
@@ -341,11 +515,10 @@ export function useRegisterPR() {
         repository,
         prNumber,
         prUrl,
-        company,
-        parseEther(reviewerRewardPoolEth),
-        parseEther(minReviewerStakeEth),
       ],
-      value: parseEther(totalValueEth),
+      value: parseEther(
+        developerStakeEth
+      ),
     });
   };
 
@@ -356,7 +529,91 @@ export function useRegisterPR() {
     isConfirming,
     isSuccess,
     error,
-    isLoading: isPending || isConfirming,
+    isLoading:
+      isPending || isConfirming,
+  };
+}
+
+/**
+ * Configure a registered PR as the company/maintainer.
+ *
+ * The connected company wallet becomes the PR company.
+ *
+ * The company provides:
+ * - minimum total APPROVE stake required
+ *   for testing eligibility
+ * - reviewer reward pool
+ *
+ * msg.value:
+ * - reviewer reward pool only
+ *
+ * The developer does not provide or control
+ * these values.
+ */
+export function useConfigurePR() {
+  const {
+    writeContract,
+    data: hash,
+    isPending,
+    error,
+  } = useWriteContract();
+
+  const {
+    isLoading: isConfirming,
+    isSuccess,
+  } = useWaitForTransactionReceipt({
+    hash,
+  });
+
+  const configurePR = (
+    prId: bigint,
+    minApprovalStakeEth: string,
+    reviewerRewardPoolEth: string
+  ) => {
+    const threshold =
+      parseFloat(
+        minApprovalStakeEth
+      );
+
+    const rewardPool =
+      parseFloat(
+        reviewerRewardPoolEth
+      );
+
+    if (
+      Number.isNaN(threshold) ||
+      threshold <= 0 ||
+      Number.isNaN(rewardPool) ||
+      rewardPool <= 0
+    ) {
+      return;
+    }
+
+    writeContract({
+      address: CONTRACT_ADDRESS,
+      abi: CONTRACT_ABI,
+      functionName: "configurePR",
+      args: [
+        prId,
+        parseEther(
+          minApprovalStakeEth
+        ),
+      ],
+      value: parseEther(
+        reviewerRewardPoolEth
+      ),
+    });
+  };
+
+  return {
+    configurePR,
+    hash,
+    isPending,
+    isConfirming,
+    isSuccess,
+    error,
+    isLoading:
+      isPending || isConfirming,
   };
 }
 
@@ -364,15 +621,16 @@ export function useRegisterPR() {
  * Stake on a PR as a reviewer.
  *
  * approveVote:
- *   true  = approve
- *   false = reject
+ *   true  = approve contribution
+ *   false = reject contribution
  *
  * The ETH amount is supplied as msg.value.
  *
- * In v3, when total reviewer stake reaches the
- * company-defined minimum reviewer stake, the
- * contract automatically marks the PR as
- * eligible for company testing.
+ * Only APPROVE reviewer stake contributes toward
+ * the company-defined testing eligibility threshold.
+ *
+ * Reject stake is recorded separately and does not
+ * contribute toward testing eligibility.
  */
 export function useStakeOnPR() {
   const {
@@ -394,9 +652,13 @@ export function useStakeOnPR() {
     approveVote: boolean,
     ethAmount: string
   ) => {
-    const parsed = parseFloat(ethAmount);
+    const parsed =
+      parseFloat(ethAmount);
 
-    if (Number.isNaN(parsed) || parsed <= 0) {
+    if (
+      Number.isNaN(parsed) ||
+      parsed <= 0
+    ) {
       return;
     }
 
@@ -404,8 +666,13 @@ export function useStakeOnPR() {
       address: CONTRACT_ADDRESS,
       abi: CONTRACT_ABI,
       functionName: "stakeOnPR",
-      args: [prId, approveVote],
-      value: parseEther(ethAmount),
+      args: [
+        prId,
+        approveVote,
+      ],
+      value: parseEther(
+        ethAmount
+      ),
     });
   };
 
@@ -416,12 +683,14 @@ export function useStakeOnPR() {
     isConfirming,
     isSuccess,
     error,
-    isLoading: isPending || isConfirming,
+    isLoading:
+      isPending || isConfirming,
   };
 }
 
 /**
- * Company approves a merged PR after the challenge period.
+ * Company approves a merged PR after the
+ * challenge period has elapsed.
  */
 export function useApprovePR() {
   const {
@@ -438,7 +707,9 @@ export function useApprovePR() {
     hash,
   });
 
-  const approvePR = (prId: bigint) => {
+  const approvePR = (
+    prId: bigint
+  ) => {
     writeContract({
       address: CONTRACT_ADDRESS,
       abi: CONTRACT_ABI,
@@ -454,12 +725,14 @@ export function useApprovePR() {
     isConfirming,
     isSuccess,
     error,
-    isLoading: isPending || isConfirming,
+    isLoading:
+      isPending || isConfirming,
   };
 }
 
 /**
- * Company rejects a merged PR after the challenge period.
+ * Company rejects a merged PR after the
+ * challenge period has elapsed.
  */
 export function useRejectPR() {
   const {
@@ -476,7 +749,9 @@ export function useRejectPR() {
     hash,
   });
 
-  const rejectPR = (prId: bigint) => {
+  const rejectPR = (
+    prId: bigint
+  ) => {
     writeContract({
       address: CONTRACT_ADDRESS,
       abi: CONTRACT_ABI,
@@ -492,7 +767,62 @@ export function useRejectPR() {
     isConfirming,
     isSuccess,
     error,
-    isLoading: isPending || isConfirming,
+    isLoading:
+      isPending || isConfirming,
+  };
+}
+
+/**
+ * Verify that a PR has been merged.
+ *
+ * This transaction is restricted by the smart contract
+ * to the configured oracle wallet.
+ *
+ * The PR must already be testing-eligible.
+ */
+export function useVerifyPRMerged() {
+  const {
+    writeContract,
+    data: hash,
+    isPending,
+    error,
+  } = useWriteContract();
+
+  const {
+    isLoading: isConfirming,
+    isSuccess,
+  } = useWaitForTransactionReceipt({
+    hash,
+  });
+
+  const verifyPRMerged = (
+    prId: bigint,
+    mergeCommit: string
+  ) => {
+    if (!mergeCommit.trim()) {
+      return;
+    }
+
+    writeContract({
+      address: CONTRACT_ADDRESS,
+      abi: CONTRACT_ABI,
+      functionName: "verifyPRMerged",
+      args: [
+        prId,
+        mergeCommit,
+      ],
+    });
+  };
+
+  return {
+    verifyPRMerged,
+    hash,
+    isPending,
+    isConfirming,
+    isSuccess,
+    error,
+    isLoading:
+      isPending || isConfirming,
   };
 }
 
@@ -501,6 +831,13 @@ export function useRejectPR() {
  *
  * Can be called by any account once the PR
  * has been approved or rejected.
+ *
+ * Settlement:
+ * - returns developer stake
+ * - returns correct reviewer stakes
+ * - distributes reviewer reward pool
+ * - slashes incorrect reviewer stakes
+ * - updates developer reputation/SBT when approved
  */
 export function useSettlePR() {
   const {
@@ -517,7 +854,9 @@ export function useSettlePR() {
     hash,
   });
 
-  const settlePR = (prId: bigint) => {
+  const settlePR = (
+    prId: bigint
+  ) => {
     writeContract({
       address: CONTRACT_ADDRESS,
       abi: CONTRACT_ABI,
@@ -533,24 +872,90 @@ export function useSettlePR() {
     isConfirming,
     isSuccess,
     error,
-    isLoading: isPending || isConfirming,
+    isLoading:
+      isPending || isConfirming,
   };
 }
 
 /* ============================================================
-   LEGACY COMPATIBILITY READ HOOKS
+   DEVTRUST V3 CONTRACT INFORMATION
+   ============================================================ */
+
+/**
+ * Read the contract owner.
+ */
+export function useContractOwner() {
+  return useReadContract({
+    address: CONTRACT_ADDRESS,
+    abi: CONTRACT_ABI,
+    functionName: "owner",
+    query: {
+      refetchInterval: 10000,
+    },
+  });
+}
+
+/**
+ * Read the configured oracle wallet.
+ */
+export function useContractOracle() {
+  return useReadContract({
+    address: CONTRACT_ADDRESS,
+    abi: CONTRACT_ABI,
+    functionName: "oracle",
+    query: {
+      refetchInterval: 10000,
+    },
+  });
+}
+
+/**
+ * Read the treasury wallet.
+ */
+export function useContractTreasury() {
+  return useReadContract({
+    address: CONTRACT_ADDRESS,
+    abi: CONTRACT_ABI,
+    functionName: "treasury",
+    query: {
+      refetchInterval: 10000,
+    },
+  });
+}
+
+/**
+ * Read the challenge period in seconds.
+ */
+export function useChallengePeriod() {
+  return useReadContract({
+    address: CONTRACT_ADDRESS,
+    abi: CONTRACT_ABI,
+    functionName: "challengePeriod",
+    query: {
+      refetchInterval: 10000,
+    },
+  });
+}
+
+/* ============================================================
+   LEGACY COMPATIBILITY HOOKS
    ============================================================
 
-   These are retained temporarily because older UI components
-   in DashboardSection.tsx still reference the old interface.
+   These remain temporarily because older UI components,
+   especially DashboardSection.tsx, still reference them.
 
-   They do not represent the actual v3 reviewer-staking flow.
+   They do NOT represent the actual V3 reviewer workflow.
+
+   The real V3 reviewer flow is:
+       useReview()
+       useStakeOnPR()
    ============================================================ */
 
 /**
  * Legacy global-staking compatibility hook.
  *
- * v3 uses stakeOnPR() instead of a global isStaked() state.
+ * V3 does not have a global reviewer registration/stake.
+ * Reviewers stake separately on individual PRs.
  */
 export function useIsStaked() {
   return {
@@ -587,43 +992,45 @@ export function useTotalRecords() {
 }
 
 /**
- * Legacy trust-information hook.
+ * Legacy trust-information compatibility hook.
  *
- * The underlying getter is still present in the v3 contract.
+ * V3 does not expose the old getTrustInfo() getter.
  */
 export function useTrustInfo() {
-  return useReadContract({
-    address: CONTRACT_ADDRESS,
-    abi: CONTRACT_ABI,
-    functionName: "getTrustInfo",
-  });
+  return {
+    data: undefined,
+    isLoading: false,
+    isError: false,
+    error: null,
+  };
 }
 
 /**
- * Legacy record getter.
+ * Legacy record getter compatibility hook.
+ *
+ * V3 does not use the old global record model.
  */
-export function useRecord(index: bigint | undefined) {
-  return useReadContract({
-    address: CONTRACT_ADDRESS,
-    abi: CONTRACT_ABI,
-    functionName: "getRecord",
-    args: index !== undefined ? [index] : undefined,
-    query: {
-      enabled: index !== undefined,
-    },
-  });
+export function useRecord(
+  _index: bigint | undefined
+) {
+  return {
+    data: undefined,
+    isLoading: false,
+    isError: false,
+    error: null,
+  };
 }
 
 /**
  * Legacy global stake() compatibility hook.
  *
- * The actual reviewer flow is useStakeOnPR().
+ * The actual V3 reviewer flow is stakeOnPR().
  */
 export function useStake() {
   return {
     stake: () => {
       console.warn(
-        "The legacy stake() function is not available in DevTrust v3. Use stakeOnPR() instead."
+        "The legacy stake() function is not available in DevTrust V3. Use stakeOnPR() instead."
       );
     },
     hash: undefined,
@@ -638,13 +1045,15 @@ export function useStake() {
 /**
  * Legacy custom-stake compatibility hook.
  *
- * The actual reviewer flow is useStakeOnPR().
+ * The actual V3 reviewer flow is stakeOnPR().
  */
 export function useStakeCustomAmount() {
   return {
-    stake: (_ethAmount: string) => {
+    stake: (
+      _ethAmount: string
+    ) => {
       console.warn(
-        "The legacy stake() function is not available in DevTrust v3. Use stakeOnPR() instead."
+        "The legacy stake() function is not available in DevTrust V3. Use stakeOnPR() instead."
       );
     },
     hash: undefined,

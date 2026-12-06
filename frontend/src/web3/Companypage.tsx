@@ -1,556 +1,49 @@
-import { useState, useEffect, useCallback } from "react";
-import { useAccount, useWriteContract, useWaitForTransactionReceipt, useReadContract } from "wagmi";
-import { parseEther, formatEther } from "viem";
-import { useGitHubAuth } from "./GitHubAuth";
-import { ConnectWalletButton } from "./ConnectWalletButton";
+import { useEffect, useState } from "react";
+import { useAccount } from "wagmi";
+import { formatEther } from "viem";
 import {
   Building2,
-  Plus,
-  ExternalLink,
   CheckCircle,
   AlertCircle,
   Loader2,
   Wallet,
   GitBranch,
-  Search,
-  ChevronRight,
+  ExternalLink,
   Coins,
   Clock,
   Shield,
-  TrendingUp,
-  Github,
   X,
+  Settings,
+  Users,
+  Target,
+  Activity,
   Info,
 } from "lucide-react";
+
+import { useGitHubAuth } from "./GitHubAuth";
+import { ConnectWalletButton } from "./ConnectWalletButton";
 
 import {
   usePRBasic,
   usePRStaking,
   useTestingEligibility,
+  usePRReviewerVotes,
   usePRStatus,
+  useConfigurePR,
+  useApprovePR,
+  useRejectPR,
+  useSettlePR,
 } from "./hooks";
 
-// ─── Contract config (V2 address — update after deploy) ──────────────────────
-
-const CONTRACT_ADDRESS_V2 = (import.meta.env.VITE_CONTRACT_ADDRESS_V2 ||
-  import.meta.env.VITE_CONTRACT_ADDRESS ||
-  "0xa28EC65D8D52fc77Bfbe553858312B9557EEc5Ad") as `0x${string}`;
-
-const BOUNTY_ABI = [
-  {
-    inputs: [{ internalType: "string", name: "issueUrl", type: "string" }],
-    name: "postBounty",
-    outputs: [],
-    stateMutability: "payable",
-    type: "function",
-  },
-  {
-    inputs: [{ internalType: "string", name: "issueUrl", type: "string" }],
-    name: "getBounty",
-    outputs: [
-      { internalType: "address", name: "company", type: "address" },
-      { internalType: "uint256", name: "developerReward", type: "uint256" },
-      { internalType: "uint256", name: "reviewerPool", type: "uint256" },
-      { internalType: "bool", name: "claimed", type: "bool" },
-    ],
-    stateMutability: "view",
-    type: "function",
-  },
-  {
-    inputs: [],
-    name: "getTotalBounties",
-    outputs: [{ internalType: "uint256", name: "", type: "uint256" }],
-    stateMutability: "view",
-    type: "function",
-  },
-  {
-    inputs: [{ internalType: "string", name: "issueUrl", type: "string" }],
-    name: "refundBounty",
-    outputs: [],
-    stateMutability: "nonpayable",
-    type: "function",
-  },
-] as const;
-
-// ─── Local storage for company's posted bounties ──────────────────────────────
-
-export interface BountyRecord {
-  issueUrl: string;
-  issueTitle: string;
-  repoName: string;
-  bountyEth: string;         // total ETH posted
-  devRewardEth: string;      // 80%
-  reviewerPoolEth: string;   // 20%
-  txHash?: string;
-  postedAt: string;          // ISO
-  status: "active" | "solved" | "refunded";
-  solvedPrUrl?: string;
+function formatAddress(address?: string) {
+  if (!address) return "—";
+  return `${address.slice(0, 8)}...${address.slice(-6)}`;
 }
 
-function bountyKey(address: string) {
-  return `devtrust_company_bounties_${address.toLowerCase()}`;
+function formatEth(value?: bigint) {
+  if (value === undefined) return "0";
+  return formatEther(value);
 }
-
-function loadBounties(address: string): BountyRecord[] {
-  try {
-    const raw = localStorage.getItem(bountyKey(address));
-    return raw ? JSON.parse(raw) : [];
-  } catch { return []; }
-}
-
-function saveBounty(address: string, record: BountyRecord) {
-  try {
-    const existing = loadBounties(address);
-    const filtered = existing.filter((r) => r.issueUrl !== record.issueUrl);
-    localStorage.setItem(bountyKey(address), JSON.stringify([record, ...filtered]));
-  } catch {}
-}
-
-function updateBountyStatus(address: string, issueUrl: string, update: Partial<BountyRecord>) {
-  try {
-    const existing = loadBounties(address);
-    const updated = existing.map((r) => r.issueUrl === issueUrl ? { ...r, ...update } : r);
-    localStorage.setItem(bountyKey(address), JSON.stringify(updated));
-  } catch {}
-}
-
-// ─── Helpers //─────────────────────────────────────────────────────────────────
-
-function TxLink({ hash }: { hash: string }) {
-  return (
-    <a
-      href={`https://sepolia.etherscan.io/tx/${hash}`}
-      target="_blank"
-      rel="noopener noreferrer"
-      className="flex items-center gap-1 text-xs text-[#00f0ff] hover:underline mt-1"
-    >
-      <ExternalLink className="w-3 h-3" />
-      View on Etherscan
-    </a>
-  );
-}
-
-function timeAgo(iso: string) {
-  const secs = Math.floor((Date.now() - new Date(iso).getTime()) / 1000);
-  if (secs < 60) return `${secs}s ago`;
-  if (secs < 3600) return `${Math.floor(secs / 60)}m ago`;
-  if (secs < 86400) return `${Math.floor(secs / 3600)}h ago`;
-  return `${Math.floor(secs / 86400)}d ago`;
-}
-
-function parseIssueUrl(url: string): { owner: string; repo: string; number: string } | null {
-  const m = url.match(/github\.com\/([^/]+)\/([^/]+)\/issues\/(\d+)/);
-  if (!m) return null;
-  return { owner: m[1], repo: m[2], number: m[3] };
-}
-
-// ─── Post Bounty Modal ────────────────────────────────────────────────────────
-
-function PostBountyModal({
-  onClose,
-  walletAddress,
-  onSuccess,
-}: {
-  onClose: () => void;
-  walletAddress: string;
-  onSuccess: () => void;
-}) {
-  const [issueUrl, setIssueUrl] = useState("");
-  const [issueTitle, setIssueTitle] = useState("");
-  const [bountyEth, setBountyEth] = useState("0.01");
-  const [urlError, setUrlError] = useState("");
-  const [isFetchingTitle, setIsFetchingTitle] = useState(false);
-
-  const { writeContract, data: hash, isPending, error } = useWriteContract();
-  const { isLoading: isConfirming, isSuccess } = useWaitForTransactionReceipt({ hash });
-
-  const isLoading = isPending || isConfirming;
-
-  // Auto-fetch issue title from GitHub API when URL changes
-  useEffect(() => {
-    const parsed = parseIssueUrl(issueUrl.trim());
-    if (!parsed) {
-      if (issueUrl.trim()) setUrlError("Must be a GitHub issue URL: github.com/owner/repo/issues/123");
-      else setUrlError("");
-      setIssueTitle("");
-      return;
-    }
-    setUrlError("");
-    setIsFetchingTitle(true);
-    fetch(`https://api.github.com/repos/${parsed.owner}/${parsed.repo}/issues/${parsed.number}`, {
-      headers: { Accept: "application/vnd.github+json" },
-    })
-      .then((r) => r.json())
-      .then((data) => {
-        if (data.title) setIssueTitle(data.title);
-        else setIssueTitle(`Issue #${parsed.number}`);
-      })
-      .catch(() => setIssueTitle(`Issue #${parsed.number}`))
-      .finally(() => setIsFetchingTitle(false));
-  }, [issueUrl]);
-
-  useEffect(() => {
-    if (isSuccess && hash) {
-      const parsed = parseIssueUrl(issueUrl.trim());
-      const repoName = parsed ? `${parsed.owner}/${parsed.repo}` : issueUrl;
-      const total = parseFloat(bountyEth);
-      const devReward = (total * 0.8).toFixed(5);
-      const reviewerPool = (total * 0.2).toFixed(5);
-      saveBounty(walletAddress, {
-        issueUrl: issueUrl.trim(),
-        issueTitle: issueTitle || `Issue`,
-        repoName,
-        bountyEth,
-        devRewardEth: devReward,
-        reviewerPoolEth: reviewerPool,
-        txHash: hash,
-        postedAt: new Date().toISOString(),
-        status: "active",
-      });
-      onSuccess();
-    }
-  }, [isSuccess]);
-
-  const handlePost = () => {
-    const trimmed = issueUrl.trim();
-    if (!parseIssueUrl(trimmed)) {
-      setUrlError("Invalid issue URL");
-      return;
-    }
-    const eth = parseFloat(bountyEth);
-    if (isNaN(eth) || eth < 0.005) {
-      setUrlError("Minimum bounty is 0.005 ETH");
-      return;
-    }
-    writeContract({
-      address: CONTRACT_ADDRESS_V2,
-      abi: BOUNTY_ABI,
-      functionName: "postBounty",
-      args: [trimmed],
-      value: parseEther(bountyEth),
-    });
-  };
-
-  const devReward = (parseFloat(bountyEth || "0") * 0.8).toFixed(4);
-  const reviewerPool = (parseFloat(bountyEth || "0") * 0.2).toFixed(4);
-
-  return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-6"
-      style={{ background: "rgba(0,0,0,0.75)", backdropFilter: "blur(10px)" }}
-      onClick={onClose}
-    >
-      <div
-        className="glass-strong rounded-2xl p-8 border w-full max-w-lg"
-        style={{ borderColor: "rgba(0,240,255,0.3)" }}
-        onClick={(e) => e.stopPropagation()}
-      >
-        {/* Header */}
-        <div className="flex items-center justify-between mb-6">
-          <div className="flex items-center gap-3">
-            <div
-              className="w-10 h-10 rounded-xl flex items-center justify-center"
-              style={{ background: "rgba(0,240,255,0.1)", border: "1px solid rgba(0,240,255,0.3)" }}
-            >
-              <Plus className="w-5 h-5 text-[#00f0ff]" />
-            </div>
-            <div>
-              <h3 className="font-bold text-white" style={{ fontFamily: "var(--font-display)" }}>
-                Post a Bounty
-              </h3>
-              <p className="text-xs text-gray-500">Attach ETH reward to a GitHub issue</p>
-            </div>
-          </div>
-          <button onClick={onClose} className="text-gray-500 hover:text-white transition-colors">
-            <X className="w-5 h-5" />
-          </button>
-        </div>
-
-        <div className="space-y-4">
-          {/* Issue URL */}
-          <div>
-            <label className="text-xs text-gray-400 mb-2 block">GitHub Issue URL</label>
-            <div className="relative">
-              <Github className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-gray-500" />
-              <input
-                type="text"
-                value={issueUrl}
-                onChange={(e) => setIssueUrl(e.target.value)}
-                placeholder="https://github.com/owner/repo/issues/42"
-                className="w-full pl-10 pr-4 py-3 rounded-xl text-sm text-white placeholder-white/30 focus:outline-none"
-                style={{
-                  background: "rgba(255,255,255,0.05)",
-                  border: urlError
-                    ? "1px solid rgba(239,68,68,0.5)"
-                    : "1px solid rgba(255,255,255,0.1)",
-                }}
-                onFocus={(e) => (e.target.style.borderColor = "rgba(0,240,255,0.4)")}
-                onBlur={(e) => (e.target.style.borderColor = urlError ? "rgba(239,68,68,0.5)" : "rgba(255,255,255,0.1)")}
-              />
-            </div>
-            {urlError && <p className="text-xs text-red-400 mt-1">{urlError}</p>}
-            {isFetchingTitle && (
-              <div className="flex items-center gap-1 mt-1 text-xs text-gray-500">
-                <Loader2 className="w-3 h-3 animate-spin" /> Fetching issue…
-              </div>
-            )}
-            {issueTitle && !urlError && (
-              <div
-                className="flex items-center gap-2 mt-2 px-3 py-2 rounded-lg text-xs"
-                style={{ background: "rgba(0,240,255,0.06)", border: "1px solid rgba(0,240,255,0.2)" }}
-              >
-                <GitBranch className="w-3 h-3 text-[#00f0ff] flex-shrink-0" />
-                <span className="text-gray-300 truncate">{issueTitle}</span>
-              </div>
-            )}
-          </div>
-
-          {/* Bounty Amount */}
-          <div>
-            <label className="text-xs text-gray-400 mb-2 block">Bounty Amount (ETH)</label>
-            <input
-              type="number"
-              value={bountyEth}
-              min="0.005"
-              step="0.001"
-              onChange={(e) => setBountyEth(e.target.value)}
-              className="w-full px-4 py-3 rounded-xl text-sm text-white focus:outline-none"
-              style={{ background: "rgba(255,255,255,0.05)", border: "1px solid rgba(0,240,255,0.3)" }}
-            />
-            <p className="text-[10px] text-gray-500 mt-1">Minimum: 0.005 ETH on Sepolia testnet</p>
-          </div>
-
-          {/* Split preview */}
-          <div
-            className="rounded-xl p-4 space-y-2"
-            style={{ background: "rgba(255,255,255,0.03)", border: "1px solid rgba(255,255,255,0.08)" }}
-          >
-            <div className="flex items-center gap-2 mb-3">
-              <Info className="w-3.5 h-3.5 text-gray-500" />
-              <span className="text-xs text-gray-400 font-medium">Bounty Distribution</span>
-            </div>
-            {[
-              { label: "Developer Reward (80%)", value: `${devReward} ETH`, color: "#10b981" },
-              { label: "Reviewer Bonus Pool (20%)", value: `${reviewerPool} ETH`, color: "#8b5cf6" },
-            ].map((row) => (
-              <div key={row.label} className="flex justify-between items-center text-xs">
-                <span className="text-gray-500">{row.label}</span>
-                <span className="font-bold font-mono" style={{ color: row.color }}>{row.value}</span>
-              </div>
-            ))}
-            <div
-              className="pt-2 mt-2 border-t border-white/10 flex justify-between text-xs"
-              style={{ borderColor: "rgba(255,255,255,0.08)" }}
-            >
-              <span className="text-gray-400">Total locked on-chain</span>
-              <span className="font-bold font-mono text-[#00f0ff]">{bountyEth} ETH</span>
-            </div>
-          </div>
-
-          {/* Error */}
-          {error && (
-            <div
-              className="flex items-start gap-2 px-4 py-3 rounded-xl text-xs"
-              style={{ background: "rgba(239,68,68,0.1)", border: "1px solid rgba(239,68,68,0.3)" }}
-            >
-              <AlertCircle className="w-4 h-4 text-red-400 flex-shrink-0" />
-              <span className="text-red-300">{(error as Error).message?.slice(0, 150)}</span>
-            </div>
-          )}
-
-          {/* Success */}
-          {isSuccess && hash && (
-            <div
-              className="px-4 py-3 rounded-xl text-xs"
-              style={{ background: "rgba(16,185,129,0.1)", border: "1px solid rgba(16,185,129,0.3)" }}
-            >
-              <p className="text-[#10b981] font-medium">✓ Bounty posted on-chain!</p>
-              <TxLink hash={hash} />
-            </div>
-          )}
-
-          {/* Actions */}
-          <div className="flex gap-3 pt-2">
-            <button
-              onClick={onClose}
-              className="flex-1 py-3 rounded-xl text-sm font-semibold text-gray-400 transition-all"
-              style={{ background: "rgba(255,255,255,0.04)", border: "1px solid rgba(255,255,255,0.1)" }}
-            >
-              {isSuccess ? "Close" : "Cancel"}
-            </button>
-            {!isSuccess && (
-              <button
-                onClick={handlePost}
-                disabled={isLoading || !!urlError || !issueUrl.trim()}
-                className="flex-1 py-3 rounded-xl text-sm font-bold transition-all active:scale-95 flex items-center justify-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed"
-                style={{ background: "linear-gradient(135deg, #00f0ff, #8b5cf6)", color: "#0a0a0f" }}
-              >
-                {isLoading ? (
-                  <><Loader2 className="w-4 h-4 animate-spin" />{isConfirming ? "Confirming…" : "Waiting…"}</>
-                ) : (
-                  <><Coins className="w-4 h-4" />Post Bounty</>
-                )}
-              </button>
-            )}
-          </div>
-        </div>
-      </div>
-    </div>
-  );
-}
-
-// ─── Bounty Card ──────────────────────────────────────────────────────────────
-
-function BountyCard({ bounty, walletAddress, onRefresh }: {
-  bounty: BountyRecord;
-  walletAddress: string;
-  onRefresh: () => void;
-}) {
-  const [isRefunding, setIsRefunding] = useState(false);
-
-  const { writeContract, data: hash, isPending, error } = useWriteContract();
-  const { isSuccess: refundSuccess } = useWaitForTransactionReceipt({ hash });
-
-  useEffect(() => {
-    if (refundSuccess) {
-      updateBountyStatus(walletAddress, bounty.issueUrl, { status: "refunded" });
-      onRefresh();
-    }
-  }, [refundSuccess]);
-
-  const statusColors: Record<string, { color: string; bg: string; border: string }> = {
-    active:   { color: "#00f0ff", bg: "rgba(0,240,255,0.08)",   border: "rgba(0,240,255,0.25)" },
-    solved:   { color: "#10b981", bg: "rgba(16,185,129,0.08)",  border: "rgba(16,185,129,0.25)" },
-    refunded: { color: "#6b7280", bg: "rgba(107,114,128,0.08)", border: "rgba(107,114,128,0.2)" },
-  };
-
-  const sc = statusColors[bounty.status];
-  const parsed = parseIssueUrl(bounty.issueUrl);
-
-  return (
-    <div
-      className="glass-strong rounded-2xl border p-6 flex flex-col gap-4 transition-all hover:border-white/20"
-      style={{ borderColor: "rgba(255,255,255,0.08)" }}
-    >
-      {/* Header */}
-      <div className="flex items-start justify-between gap-3">
-        <div className="flex-1 min-w-0">
-          <div className="flex items-center gap-2 mb-1">
-            <Building2 className="w-3.5 h-3.5 text-gray-500" />
-            <span className="text-[10px] text-gray-500 font-mono truncate">{bounty.repoName}</span>
-          </div>
-          <h4
-            className="text-sm font-bold text-white line-clamp-2 leading-snug"
-            style={{ fontFamily: "var(--font-display)" }}
-          >
-            {bounty.issueTitle}
-          </h4>
-        </div>
-        <span
-          className="text-xs px-2.5 py-1 rounded-full font-medium flex-shrink-0"
-          style={{ color: sc.color, background: sc.bg, border: `1px solid ${sc.border}` }}
-        >
-          {bounty.status === "active" ? "● Open" : bounty.status === "solved" ? "✓ Solved" : "Refunded"}
-        </span>
-      </div>
-
-      {/* Stats */}
-      <div className="grid grid-cols-3 gap-2 text-center text-xs">
-        {[
-          { label: "Total Bounty", value: `${bounty.bountyEth} ETH`, color: "#00f0ff" },
-          { label: "Dev Reward", value: `${bounty.devRewardEth} ETH`, color: "#10b981" },
-          { label: "Reviewer Pool", value: `${bounty.reviewerPoolEth} ETH`, color: "#8b5cf6" },
-        ].map((s) => (
-          <div
-            key={s.label}
-            className="px-2 py-2 rounded-lg"
-            style={{ background: "rgba(255,255,255,0.03)", border: "1px solid rgba(255,255,255,0.06)" }}
-          >
-            <div className="font-bold font-mono" style={{ color: s.color }}>{s.value}</div>
-            <div className="text-[9px] text-gray-600 mt-0.5">{s.label}</div>
-          </div>
-        ))}
-      </div>
-
-      {/* Footer */}
-      <div className="flex items-center justify-between pt-1">
-        <div className="flex items-center gap-1 text-xs text-gray-500">
-          <Clock className="w-3 h-3" />
-          {timeAgo(bounty.postedAt)}
-        </div>
-        <div className="flex items-center gap-2">
-          {bounty.txHash && <TxLink hash={bounty.txHash} />}
-          <a
-            href={bounty.issueUrl}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="flex items-center gap-1 text-xs text-gray-500 hover:text-[#00f0ff] transition-colors"
-          >
-            <ExternalLink className="w-3.5 h-3.5" />
-            {parsed ? `#${parsed.number}` : "View"}
-          </a>
-        </div>
-      </div>
-
-      {/* Refund button for active bounties */}
-      {bounty.status === "active" && (
-        <button
-          onClick={() => {
-            if (!confirm("Refund this bounty? The ETH will be returned to your wallet.")) return;
-            writeContract({
-              address: CONTRACT_ADDRESS_V2,
-              abi: BOUNTY_ABI,
-              functionName: "refundBounty",
-              args: [bounty.issueUrl],
-            });
-          }}
-          disabled={isPending}
-          className="w-full py-2 rounded-xl text-xs font-medium transition-all hover:bg-red-500/10 disabled:opacity-50"
-          style={{ color: "#9ca3af", border: "1px solid rgba(255,255,255,0.07)" }}
-        >
-          {isPending ? "Processing…" : "Refund Bounty"}
-        </button>
-      )}
-
-      {error && (
-        <p className="text-xs text-red-400">{(error as Error).message?.slice(0, 100)}</p>
-      )}
-    </div>
-  );
-}
-
-// ─── Stats Bar ────────────────────────────────────────────────────────────────
-
-function CompanyStatsBar({ address }: { address: string }) {
-  const bounties = loadBounties(address);
-  const active = bounties.filter((b) => b.status === "active").length;
-  const solved = bounties.filter((b) => b.status === "solved").length;
-  const totalEth = bounties.reduce((s, b) => s + parseFloat(b.bountyEth || "0"), 0);
-
-  const { data: onChainTotal } = useReadContract({
-    address: CONTRACT_ADDRESS_V2,
-    abi: BOUNTY_ABI,
-    functionName: "getTotalBounties",
-  });
-
-  return (
-    <div className="grid grid-cols-4 gap-4 mb-8">
-      {[
-        { label: "Active Bounties", value: active, color: "#00f0ff" },
-        { label: "Solved Issues", value: solved, color: "#10b981" },
-        { label: "ETH Posted", value: `${totalEth.toFixed(4)}`, color: "#8b5cf6" },
-        { label: "On-Chain Bounties", value: onChainTotal?.toString() ?? "…", color: "#f92b88" },
-      ].map((s) => (
-        <div key={s.label} className="glass rounded-xl px-4 py-3 text-center">
-          <div className="text-lg font-bold font-mono" style={{ color: s.color }}>{s.value}</div>
-          <div className="text-xs text-gray-500 mt-0.5">{s.label}</div>
-        </div>
-      ))}
-    </div>
-  );
-}
-
-// ─── Company Gate (not connected) ─────────────────────────────────────────────
 
 function CompanyGate() {
   return (
@@ -558,50 +51,523 @@ function CompanyGate() {
       <div className="glass-strong rounded-2xl border border-white/10 p-12 text-center max-w-md">
         <div
           className="w-16 h-16 rounded-full flex items-center justify-center mx-auto mb-4"
-          style={{ background: "linear-gradient(135deg, rgba(0,240,255,0.2), rgba(139,92,246,0.2))" }}
+          style={{
+            background:
+              "linear-gradient(135deg, rgba(0,240,255,0.2), rgba(139,92,246,0.2))",
+          }}
         >
           <Building2 className="w-8 h-8 text-[#00f0ff]" />
         </div>
-        <h3 className="text-2xl font-bold mb-2" style={{ fontFamily: "var(--font-display)" }}>
+
+        <h3
+          className="text-2xl font-bold mb-2"
+          style={{ fontFamily: "var(--font-display)" }}
+        >
           Company Portal
         </h3>
+
         <p className="text-gray-400 mb-8 leading-relaxed">
-          Connect your wallet to review contributions that have reached the company-defined reviewer-stake threshold and manage the testing and verification lifecycle.
+          Connect your company or maintainer wallet to configure reviewer
+          incentives and review contributions that become eligible for
+          company testing.
         </p>
+
         <ConnectWalletButton variant="inline" className="mx-auto" />
-        <p className="text-xs text-gray-500 mt-4">DevTrust v3 · Sepolia testnet
-</p>
+
+        <p className="text-xs text-gray-500 mt-4">
+          DevTrust v3 · Sepolia testnet
+        </p>
       </div>
     </div>
   );
 }
 
-// ─── Main Company Page 
-// ─── DevTrust v3: Company Testing Inbox ─────────────────────────────────────
+function ConfigureContribution({
+  prIdInput,
+  setPrIdInput,
+}: {
+  prIdInput: string;
+  setPrIdInput: (value: string) => void;
+}) {  const { address } = useAccount();
 
-function V3CompanyTestingInbox() {
-  const DEMO_PR_ID = 2n;
+  const [rewardPoolEth, setRewardPoolEth] = useState("0.002");
+  const [minApprovalStakeEth, setMinApprovalStakeEth] = useState("0.003");
 
-  const { address } = useAccount();
+  const [localError, setLocalError] = useState("");
+
+  const prId =
+    prIdInput.trim() && /^\d+$/.test(prIdInput.trim())
+      ? BigInt(prIdInput.trim())
+      : 0n;
 
   const {
     data: prBasic,
     isLoading: isBasicLoading,
-  } = usePRBasic(DEMO_PR_ID);
+    error: basicError,
+  } = usePRBasic(prId);
+
+  const {
+    configurePR,
+    isLoading: isConfiguring,
+    isSuccess,
+    error: configureError,
+  } = useConfigurePR(
+    prId,
+    minApprovalStakeEth,
+    rewardPoolEth
+  );
+
+  const developer = prBasic?.[4] as string | undefined;
+  const company = prBasic?.[5] as string | undefined;
+  const repository = prBasic?.[1] as string | undefined;
+  const prNumber = prBasic?.[2] as bigint | undefined;
+  const prUrl = prBasic?.[3] as string | undefined;
+
+  const isAlreadyConfigured =
+    !!company && company !== "0x0000000000000000000000000000000000000000";
+
+  const isDeveloper =
+    !!address &&
+    !!developer &&
+    address.toLowerCase() === developer.toLowerCase();
+
+  const rewardPoolValid =
+    Number(rewardPoolEth) > 0;
+
+  const thresholdValid =
+    Number(minApprovalStakeEth) >= 0.001;
+
+  const canConfigure =
+    !!address &&
+    prId > 0n &&
+    !isBasicLoading &&
+    !!prBasic &&
+    !isAlreadyConfigured &&
+    !isDeveloper &&
+    rewardPoolValid &&
+    thresholdValid &&
+    !isConfiguring;
+
+  useEffect(() => {
+    if (isSuccess) {
+      setLocalError("");
+    }
+  }, [isSuccess]);
+
+  const handleConfigure = () => {
+    setLocalError("");
+
+    if (!address) {
+      setLocalError("Connect the company wallet first.");
+      return;
+    }
+
+    if (prId <= 0n) {
+      setLocalError("Enter a valid PR ID.");
+      return;
+    }
+
+    if (!prBasic) {
+      setLocalError("This PR could not be found on-chain.");
+      return;
+    }
+
+    if (isAlreadyConfigured) {
+      setLocalError(
+        "This PR has already been configured with a company."
+      );
+      return;
+    }
+
+    if (isDeveloper) {
+      setLocalError(
+        "The developer who registered the PR cannot configure it as the company."
+      );
+      return;
+    }
+
+    if (!rewardPoolValid) {
+      setLocalError(
+        "Reviewer reward pool must be greater than 0 ETH."
+      );
+      return;
+    }
+
+    if (!thresholdValid) {
+      setLocalError(
+        "Approval threshold must be at least 0.001 ETH."
+      );
+      return;
+    }
+
+    configurePR(prId, minApprovalStakeEth, rewardPoolEth);
+  };
+
+  return (
+    <div
+      className="glass-strong rounded-2xl border p-8"
+      style={{ borderColor: "rgba(0,240,255,0.18)" }}
+    >
+      <div className="flex items-start gap-3 mb-6">
+        <div
+          className="w-10 h-10 rounded-xl flex items-center justify-center flex-shrink-0"
+          style={{
+            background: "rgba(0,240,255,0.1)",
+            border: "1px solid rgba(0,240,255,0.25)",
+          }}
+        >
+          <Settings className="w-5 h-5 text-[#00f0ff]" />
+        </div>
+
+        <div>
+          <h3
+            className="font-bold text-white"
+            style={{ fontFamily: "var(--font-display)" }}
+          >
+            Configure Contribution
+          </h3>
+
+          <p className="text-xs text-gray-500 mt-1">
+            Set the reviewer reward pool and the total approved-stake
+            threshold for a registered contribution.
+          </p>
+        </div>
+      </div>
+
+      <div
+        className="rounded-xl p-4 mb-5"
+        style={{
+          background: "rgba(139,92,246,0.06)",
+          border: "1px solid rgba(139,92,246,0.18)",
+        }}
+      >
+        <div className="flex items-center gap-3">
+          <Wallet className="w-4 h-4 text-[#8b5cf6]" />
+
+          <div className="min-w-0">
+            <div className="text-[10px] text-gray-500 uppercase tracking-wider">
+              Company / Maintainer Wallet
+            </div>
+
+            <div className="text-sm text-white font-mono mt-1">
+              {formatAddress(address)}
+            </div>
+          </div>
+        </div>
+
+        <p className="text-[10px] text-gray-600 mt-2">
+          This connected wallet becomes the company recorded on-chain.
+          No wallet address needs to be entered manually.
+        </p>
+      </div>
+
+      <div className="mb-4">
+        <label className="text-xs text-gray-400 mb-2 block">
+          Registered PR ID
+        </label>
+
+        <input
+          type="number"
+          min="1"
+	  step="1"
+          value={prIdInput}
+          onChange={(e) => setPrIdInput(e.target.value)}
+          placeholder="Example: 2"
+          className="w-full px-4 py-3 rounded-xl text-sm text-white placeholder-white/30 focus:outline-none"
+          style={{
+            background: "rgba(255,255,255,0.05)",
+            border: "1px solid rgba(255,255,255,0.1)",
+          }}
+        />
+
+        <p className="text-[10px] text-gray-600 mt-1">
+          Enter the on-chain DevTrust PR ID registered by the developer.
+        </p>
+      </div>
+
+      {isBasicLoading && prId > 0n && (
+        <div className="flex items-center gap-2 text-xs text-gray-500 py-4">
+          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+          Reading contribution from Sepolia...
+        </div>
+      )}
+
+      {prBasic && !isBasicLoading && (
+        <div
+          className="rounded-xl p-4 mb-5"
+          style={{
+            background: "rgba(255,255,255,0.025)",
+            border: "1px solid rgba(255,255,255,0.07)",
+          }}
+        >
+          <div className="flex items-start justify-between gap-4">
+            <div className="min-w-0">
+              <div className="text-[10px] text-gray-500 uppercase tracking-wider">
+                Contribution
+              </div>
+
+              <div className="text-sm font-bold text-white mt-1">
+                {repository || "Unknown repository"}
+              </div>
+
+              {prNumber !== undefined && (
+                <div className="text-xs text-[#00f0ff] mt-1">
+                  PR #{prNumber.toString()}
+                </div>
+              )}
+
+              {prUrl && (
+                <a
+                  href={prUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 text-[10px] text-gray-500 hover:text-[#00f0ff] mt-2"
+                >
+                  <ExternalLink className="w-3 h-3" />
+                  View GitHub PR
+                </a>
+              )}
+            </div>
+
+            <span
+              className="text-[9px] px-2 py-1 rounded-full font-bold flex-shrink-0"
+              style={{
+                color: isAlreadyConfigured
+                  ? "#f59e0b"
+                  : "#10b981",
+                background: isAlreadyConfigured
+                  ? "rgba(245,158,11,0.1)"
+                  : "rgba(16,185,129,0.1)",
+                border: isAlreadyConfigured
+                  ? "1px solid rgba(245,158,11,0.25)"
+                  : "1px solid rgba(16,185,129,0.25)",
+              }}
+            >
+              {isAlreadyConfigured
+                ? "ALREADY CONFIGURED"
+                : "READY TO CONFIGURE"}
+            </span>
+          </div>
+
+          <div className="mt-3 pt-3 border-t border-white/10 text-[10px] text-gray-600">
+            Developer:{" "}
+            <span className="text-gray-400 font-mono">
+              {formatAddress(developer)}
+            </span>
+          </div>
+
+          {isAlreadyConfigured && (
+            <div className="mt-2 text-[10px] text-yellow-500">
+              Company already recorded:
+              {" "}
+              <span className="font-mono">
+                {formatAddress(company)}
+              </span>
+            </div>
+          )}
+
+          {isDeveloper && (
+            <div className="mt-2 text-[10px] text-red-400">
+              The connected wallet is the developer of this PR and cannot
+              configure it as the company.
+            </div>
+          )}
+        </div>
+      )}
+
+      <div className="grid md:grid-cols-2 gap-4">
+        <div>
+          <label className="text-xs text-gray-400 mb-2 block">
+            Reviewer Reward Pool (ETH)
+          </label>
+
+          <input
+            type="number"
+            min="0.0001"
+            step="0.001"
+            value={rewardPoolEth}
+            onChange={(e) => setRewardPoolEth(e.target.value)}
+            className="w-full px-4 py-3 rounded-xl text-sm text-white focus:outline-none"
+            style={{
+              background: "rgba(255,255,255,0.05)",
+              border: "1px solid rgba(139,92,246,0.3)",
+            }}
+          />
+
+          <p className="text-[10px] text-gray-600 mt-1">
+            ETH deposited by the company and distributed to correct
+            reviewers during settlement.
+          </p>
+        </div>
+
+        <div>
+          <label className="text-xs text-gray-400 mb-2 block">
+            Approval Stake Threshold (ETH)
+          </label>
+
+          <input
+            type="number"
+            min="0.001"
+            step="0.001"
+            value={minApprovalStakeEth}
+            onChange={(e) =>
+              setMinApprovalStakeEth(e.target.value)
+            }
+            className="w-full px-4 py-3 rounded-xl text-sm text-white focus:outline-none"
+            style={{
+              background: "rgba(255,255,255,0.05)",
+              border: "1px solid rgba(0,240,255,0.3)",
+            }}
+          />
+
+          <p className="text-[10px] text-gray-600 mt-1">
+            Total Approve-side reviewer stake required before testing
+            eligibility is reached.
+          </p>
+        </div>
+      </div>
+
+      <div
+        className="rounded-xl p-4 mt-5"
+        style={{
+          background: "rgba(255,255,255,0.025)",
+          border: "1px solid rgba(255,255,255,0.07)",
+        }}
+      >
+        <div className="flex items-start gap-2">
+          <Info className="w-4 h-4 text-gray-500 mt-0.5 flex-shrink-0" />
+
+          <div className="text-[10px] text-gray-500 leading-relaxed">
+            <span className="text-gray-300 font-semibold">
+              How the threshold works:
+            </span>{" "}
+            only reviewer stakes attached to an{" "}
+            <span className="text-green-400">Approve</span> vote count
+            toward this threshold. Reject-side stake remains visible as
+            a negative signal but does not make the contribution eligible
+            for testing.
+          </div>
+        </div>
+      </div>
+
+      {(localError || basicError || configureError) && (
+        <div
+          className="flex items-start gap-2 px-4 py-3 rounded-xl text-xs mt-5"
+          style={{
+            background: "rgba(239,68,68,0.08)",
+            border: "1px solid rgba(239,68,68,0.25)",
+          }}
+        >
+          <AlertCircle className="w-4 h-4 text-red-400 flex-shrink-0" />
+
+          <span className="text-red-300 break-words">
+            {localError ||
+              (configureError as Error)?.message ||
+              (basicError as Error)?.message ||
+              "Unable to read the contribution."}
+          </span>
+        </div>
+      )}
+
+      {isSuccess && (
+        <div
+          className="flex items-start gap-2 px-4 py-3 rounded-xl text-xs mt-5"
+          style={{
+            background: "rgba(16,185,129,0.08)",
+            border: "1px solid rgba(16,185,129,0.25)",
+          }}
+        >
+          <CheckCircle className="w-4 h-4 text-green-400 flex-shrink-0" />
+
+          <div className="text-green-300">
+            Contribution configured successfully. The connected wallet
+            is now recorded as the company, and the reviewer reward pool
+            and approval threshold are locked into the PR configuration.
+          </div>
+        </div>
+      )}
+
+      <button
+        type="button"
+        disabled={!canConfigure}
+        onClick={handleConfigure}
+        className="w-full mt-5 py-3 rounded-xl text-sm font-bold flex items-center justify-center gap-2 transition-all disabled:opacity-50 disabled:cursor-not-allowed"
+        style={{
+          background:
+            "linear-gradient(135deg, #00f0ff, #8b5cf6)",
+          color: "#0a0a0f",
+        }}
+      >
+        {isConfiguring ? (
+          <>
+            <Loader2 className="w-4 h-4 animate-spin" />
+            Configuring on-chain...
+          </>
+        ) : (
+          <>
+            <Settings className="w-4 h-4" />
+            Configure Contribution
+          </>
+        )}
+      </button>
+    </div>
+  );
+}
+
+function V3CompanyTestingInbox({
+  prId,
+}: {
+  prId: bigint;
+}) {
+
+  const { address } = useAccount();
+
+  const {
+    approvePR,
+    isLoading: isApproving,
+    isSuccess: isApproveSuccess,
+    error: approveError,
+  } = useApprovePR();
+
+  const {
+    rejectPR,
+    isLoading: isRejecting,
+    isSuccess: isRejectSuccess,
+    error: rejectError,
+  } = useRejectPR();
+
+  const {
+    settlePR,
+    hash: settleTxHash,
+    isLoading: isSettling,
+    isSuccess: isSettleSuccess,
+    error: settleError,
+  } = useSettlePR();
+
+  const {
+    data: prBasic,
+    isLoading: isBasicLoading,
+  } = usePRBasic(prId);
 
   const {
     data: prStaking,
     isLoading: isStakingLoading,
-  } = usePRStaking(DEMO_PR_ID);
+  } = usePRStaking(prId);
 
   const {
     data: eligibility,
     isLoading: isEligibilityLoading,
-  } = useTestingEligibility(DEMO_PR_ID);
+  } = useTestingEligibility(prId);
+
+  const {
+    data: reviewerVotes,
+    isLoading: isVotesLoading,
+  } = usePRReviewerVotes(prId);
 
   const {
     data: prStatus,
-  } = usePRStatus(DEMO_PR_ID);
+    isLoading: isStatusLoading,
+  } = usePRStatus(prId);
 
   const repository = prBasic?.[1] as string | undefined;
   const prNumber = prBasic?.[2] as bigint | undefined;
@@ -611,29 +577,43 @@ function V3CompanyTestingInbox() {
 
   const developerStake = prStaking?.[0] as bigint | undefined;
   const reviewerRewardPool = prStaking?.[1] as bigint | undefined;
-  const totalReviewerStake = prStaking?.[2] as bigint | undefined;
-  const reviewerCount = prStaking?.[3] as bigint | undefined;
 
-  const reviewerThreshold = eligibility?.[1] as bigint | undefined;
-  const testingEligible = eligibility?.[2] as boolean | undefined;
+  const totalReviewerStake =
+    reviewerVotes?.[2] as bigint | undefined;
 
-  const status = prStatus?.[0] as bigint | undefined;
-  const challengeDeadline = prStatus?.[3] as bigint | undefined;
+  const reviewerCount =
+    reviewerVotes?.[3] as bigint | undefined;
+
+  const totalApproveStake =
+    reviewerVotes?.[0] as bigint | undefined;
+
+  const totalRejectStake =
+    reviewerVotes?.[1] as bigint | undefined;
+
+  const reviewerThreshold =
+    eligibility?.[1] as bigint | undefined;
+
+  const testingEligible =
+    eligibility?.[2] as boolean | undefined;
+
+  const status =
+  prStatus?.[0] as bigint | undefined;
+
+const challengeDeadline =
+  prStatus?.[3] as bigint | undefined;
+
+const settled =
+  prStatus?.[4] as boolean | undefined;
 
   const isLoading =
     isBasicLoading ||
     isStakingLoading ||
-    isEligibilityLoading;
+    isEligibilityLoading ||
+    isVotesLoading ||
+    isStatusLoading;
 
-  // DevTrust v3 enum:
-  // 0 = NONE
-  // 1 = OPEN
-  // 2 = MERGED
-  // 3 = APPROVED
-  // 4 = REJECTED
-  // 5 = SETTLED
-
-  const statusNumber = status !== undefined ? Number(status) : undefined;
+  const statusNumber =
+    status !== undefined ? Number(status) : undefined;
 
   const statusLabel =
     statusNumber === 1
@@ -649,16 +629,37 @@ function V3CompanyTestingInbox() {
               : "Loading";
 
   const isCompany =
-    address &&
-    company &&
+    !!address &&
+    !!company &&
+    company !== "0x0000000000000000000000000000000000000000" &&
     address.toLowerCase() === company.toLowerCase();
+
+  const now = Math.floor(Date.now() / 1000);
+
+  const challengeExpired =
+    challengeDeadline !== undefined &&
+    challengeDeadline > 0n &&
+    BigInt(now) >= challengeDeadline;
+
+  const canDecide =
+    isCompany &&
+    statusNumber === 2 &&
+    testingEligible === true &&
+    challengeExpired;
+
+  const canSettle =
+    (statusNumber === 3 || statusNumber === 4) &&
+    settled !== true &&
+    !isSettling;
+
+  const isDecisionPending =
+    isApproving || isRejecting || isSettling;
 
   return (
     <div
       className="glass-strong rounded-2xl border p-8"
       style={{ borderColor: "rgba(139,92,246,0.25)" }}
     >
-      {/* Header */}
       <div className="flex items-start gap-3 mb-6">
         <div
           className="w-10 h-10 rounded-xl flex items-center justify-center flex-shrink-0"
@@ -667,7 +668,7 @@ function V3CompanyTestingInbox() {
             border: "1px solid rgba(139,92,246,0.3)",
           }}
         >
-          <GitBranch className="w-5 h-5 text-[#8b5cf6]" />
+          <Activity className="w-5 h-5 text-[#8b5cf6]" />
         </div>
 
         <div className="flex-1">
@@ -692,8 +693,8 @@ function V3CompanyTestingInbox() {
           </div>
 
           <p className="text-xs text-gray-500 mt-1">
-            Contributions that reached the company-defined reviewer-stake
-            threshold.
+            Review contributions that have reached the company-defined
+            approved-stake threshold.
           </p>
         </div>
       </div>
@@ -701,11 +702,21 @@ function V3CompanyTestingInbox() {
       {isLoading ? (
         <div className="flex items-center justify-center py-10 text-sm text-gray-500 gap-2">
           <Loader2 className="w-4 h-4 animate-spin" />
-          Reading DevTrust v3 from Sepolia…
+          Reading DevTrust v3 from Sepolia...
+        </div>
+      ) : !prBasic ? (
+        <div
+          className="rounded-xl p-5 text-sm text-gray-500"
+          style={{
+            background: "rgba(255,255,255,0.025)",
+            border: "1px solid rgba(255,255,255,0.07)",
+          }}
+        >
+          PR #{prId.toString()} could not be read from the deployed
+          DevTrust v3 contract.
         </div>
       ) : (
-        <>
-          {/* PR identity */}
+        <div>
           <div
             className="rounded-xl p-5 mb-4"
             style={{
@@ -745,18 +756,15 @@ function V3CompanyTestingInbox() {
               <span
                 className="flex-shrink-0 text-xs px-3 py-1.5 rounded-full font-semibold"
                 style={{
-                  color:
-                    testingEligible
-                      ? "#10b981"
-                      : "#9ca3af",
-                  background:
-                    testingEligible
-                      ? "rgba(16,185,129,0.1)"
-                      : "rgba(255,255,255,0.04)",
-                  border:
-                    testingEligible
-                      ? "1px solid rgba(16,185,129,0.25)"
-                      : "1px solid rgba(255,255,255,0.08)",
+                  color: testingEligible
+                    ? "#10b981"
+                    : "#9ca3af",
+                  background: testingEligible
+                    ? "rgba(16,185,129,0.1)"
+                    : "rgba(255,255,255,0.04)",
+                  border: testingEligible
+                    ? "1px solid rgba(16,185,129,0.25)"
+                    : "1px solid rgba(255,255,255,0.08)",
                 }}
               >
                 {testingEligible
@@ -766,28 +774,50 @@ function V3CompanyTestingInbox() {
             </div>
           </div>
 
-          {/* Threshold */}
-          <div className="grid sm:grid-cols-3 gap-3 mb-5">
+          <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-3 mb-5">
             <div
               className="rounded-xl p-4"
               style={{
-                background: "rgba(255,255,255,0.025)",
-                border: "1px solid rgba(255,255,255,0.07)",
+                background: "rgba(16,185,129,0.045)",
+                border: "1px solid rgba(16,185,129,0.15)",
               }}
             >
-              <div className="text-[10px] text-gray-500 uppercase tracking-wider">
-                Reviewer Stake
+              <div className="flex items-center gap-2">
+                <CheckCircle className="w-3.5 h-3.5 text-green-400" />
+                <div className="text-[10px] text-gray-500 uppercase tracking-wider">
+                  Approve Stake
+                </div>
               </div>
 
               <div className="text-lg font-bold text-white font-mono mt-1">
-                {totalReviewerStake !== undefined
-                  ? formatEther(totalReviewerStake)
-                  : "0"}{" "}
-                ETH
+                {formatEth(totalApproveStake)} ETH
               </div>
 
               <div className="text-[10px] text-gray-600 mt-1">
-                Current total
+                Counts toward eligibility
+              </div>
+            </div>
+
+            <div
+              className="rounded-xl p-4"
+              style={{
+                background: "rgba(239,68,68,0.04)",
+                border: "1px solid rgba(239,68,68,0.14)",
+              }}
+            >
+              <div className="flex items-center gap-2">
+                <X className="w-3.5 h-3.5 text-red-400" />
+                <div className="text-[10px] text-gray-500 uppercase tracking-wider">
+                  Reject Stake
+                </div>
+              </div>
+
+              <div className="text-lg font-bold text-white font-mono mt-1">
+                {formatEth(totalRejectStake)} ETH
+              </div>
+
+              <div className="text-[10px] text-gray-600 mt-1">
+                Negative reviewer signal
               </div>
             </div>
 
@@ -798,19 +828,19 @@ function V3CompanyTestingInbox() {
                 border: "1px solid rgba(255,255,255,0.07)",
               }}
             >
-              <div className="text-[10px] text-gray-500 uppercase tracking-wider">
-                Required Threshold
+              <div className="flex items-center gap-2">
+                <Coins className="w-3.5 h-3.5 text-[#00f0ff]" />
+                <div className="text-[10px] text-gray-500 uppercase tracking-wider">
+                  Total Reviewer Stake
+                </div>
               </div>
 
               <div className="text-lg font-bold text-white font-mono mt-1">
-                {reviewerThreshold !== undefined
-                  ? formatEther(reviewerThreshold)
-                  : "0"}{" "}
-                ETH
+                {formatEth(totalReviewerStake)} ETH
               </div>
 
               <div className="text-[10px] text-gray-600 mt-1">
-                Company-defined minimum
+                Approve + Reject stake
               </div>
             </div>
 
@@ -821,8 +851,11 @@ function V3CompanyTestingInbox() {
                 border: "1px solid rgba(255,255,255,0.07)",
               }}
             >
-              <div className="text-[10px] text-gray-500 uppercase tracking-wider">
-                Reviewers
+              <div className="flex items-center gap-2">
+                <Users className="w-3.5 h-3.5 text-[#8b5cf6]" />
+                <div className="text-[10px] text-gray-500 uppercase tracking-wider">
+                  Reviewers
+                </div>
               </div>
 
               <div className="text-lg font-bold text-white font-mono mt-1">
@@ -830,12 +863,67 @@ function V3CompanyTestingInbox() {
               </div>
 
               <div className="text-[10px] text-gray-600 mt-1">
-                Reviewer(s) participating
+                Participating reviewers
               </div>
             </div>
           </div>
 
-          {/* Testing gate */}
+          <div
+            className="rounded-xl p-5 mb-5"
+            style={{
+              background: "rgba(255,255,255,0.02)",
+              border: "1px solid rgba(255,255,255,0.07)",
+            }}
+          >
+            <div className="flex items-center gap-2 mb-4">
+              <Target className="w-4 h-4 text-[#00f0ff]" />
+
+              <div className="text-sm font-semibold text-white">
+                Company Testing Threshold
+              </div>
+            </div>
+
+            <div className="grid sm:grid-cols-3 gap-4">
+              <div>
+                <div className="text-[10px] text-gray-500">
+                  Required Approve Stake
+                </div>
+
+                <div className="text-sm font-bold text-white font-mono mt-1">
+                  {formatEth(reviewerThreshold)} ETH
+                </div>
+              </div>
+
+              <div>
+                <div className="text-[10px] text-gray-500">
+                  Current Approve Stake
+                </div>
+
+                <div className="text-sm font-bold text-white font-mono mt-1">
+                  {formatEth(totalApproveStake)} ETH
+                </div>
+              </div>
+
+              <div>
+                <div className="text-[10px] text-gray-500">
+                  Eligibility
+                </div>
+
+                <div
+                  className={`text-sm font-bold mt-1 ${
+                    testingEligible
+                      ? "text-green-400"
+                      : "text-yellow-400"
+                  }`}
+                >
+                  {testingEligible
+                    ? "Eligible for Testing"
+                    : "Below Threshold"}
+                </div>
+              </div>
+            </div>
+          </div>
+
           <div
             className="rounded-xl p-5 mb-5"
             style={{
@@ -863,14 +951,13 @@ function V3CompanyTestingInbox() {
 
                 <p className="text-xs text-gray-500 mt-1 leading-relaxed">
                   {testingEligible
-                    ? "The reviewer-backed stake has reached the minimum threshold specified by the company. The company can now test the contribution off-chain."
-                    : "The contribution remains in the reviewer staking stage until the company-defined minimum reviewer stake is reached."}
+                    ? "The total reviewer stake supporting an Approve vote has reached the company-defined threshold. The company can now prioritize and test the contribution off-chain."
+                    : "Only Approve-side reviewer stake contributes to this threshold. Reject-side stake remains visible as a negative signal."}
                 </p>
               </div>
             </div>
           </div>
 
-          {/* Lifecycle */}
           <div
             className="rounded-xl p-5"
             style={{
@@ -879,7 +966,7 @@ function V3CompanyTestingInbox() {
             }}
           >
             <div className="text-xs font-semibold text-white mb-4">
-              DevTrust v3 lifecycle
+              DevTrust v3 Lifecycle
             </div>
 
             <div className="space-y-3 text-xs">
@@ -891,47 +978,36 @@ function V3CompanyTestingInbox() {
               </div>
 
               <div className="flex items-center gap-3">
-                <span
-                  className={
-                    testingEligible
-                      ? "text-green-400"
-                      : "text-yellow-400"
-                  }
-                >
-                  {testingEligible ? "✓" : "●"}
-                </span>
-                <span className="text-gray-300">
-                  Reviewer stake reaches company threshold
-                </span>
-              </div>
+  <span
+    className={
+      testingEligible
+        ? "text-green-400"
+        : "text-gray-600"
+    }
+  >
+    {testingEligible ? "→" : "○"}
+  </span>
 
+  <span className="text-gray-300">
+    Company testing (off-chain)
+  </span>
+</div>
+              
               <div className="flex items-center gap-3">
                 <span
                   className={
-                    testingEligible
+                    statusNumber !== undefined &&
+                    statusNumber >= 2
                       ? "text-green-400"
                       : "text-gray-600"
                   }
                 >
-                  {testingEligible ? "✓" : "○"}
-                </span>
-                <span className="text-gray-300">
-                  Company testing
-                </span>
-              </div>
-
-              <div className="flex items-center gap-3">
-                <span
-                  className={
-                    statusNumber !== undefined && statusNumber >= 2
-                      ? "text-green-400"
-                      : "text-gray-600"
-                  }
-                >
-                  {statusNumber !== undefined && statusNumber >= 2
+                  {statusNumber !== undefined &&
+                  statusNumber >= 2
                     ? "✓"
                     : "○"}
                 </span>
+
                 <span className="text-gray-300">
                   GitHub merge verified by oracle
                 </span>
@@ -940,12 +1016,14 @@ function V3CompanyTestingInbox() {
               <div className="flex items-center gap-3">
                 <span
                   className={
-                    statusNumber !== undefined && statusNumber >= 2
+                    statusNumber !== undefined &&
+                    statusNumber >= 2
                       ? "text-green-400"
                       : "text-gray-600"
                   }
                 >
-                  {statusNumber !== undefined && statusNumber >= 2
+                  {statusNumber !== undefined &&
+                  statusNumber >= 2
                     ? "✓"
                     : "○"}
                 </span>
@@ -958,12 +1036,14 @@ function V3CompanyTestingInbox() {
               <div className="flex items-center gap-3">
                 <span
                   className={
-                    statusNumber !== undefined && statusNumber >= 3
+                    statusNumber !== undefined &&
+                    statusNumber >= 3
                       ? "text-green-400"
                       : "text-gray-600"
                   }
                 >
-                  {statusNumber !== undefined && statusNumber >= 3
+                  {statusNumber !== undefined &&
+                  statusNumber >= 3
                     ? "✓"
                     : "○"}
                 </span>
@@ -972,9 +1052,263 @@ function V3CompanyTestingInbox() {
                   Company approval / rejection
                 </span>
               </div>
+
+              <div className="flex items-center gap-3">
+                <span
+                  className={
+                    statusNumber === 5
+                      ? "text-green-400"
+                      : "text-gray-600"
+                  }
+                >
+                  {statusNumber === 5 ? "✓" : "○"}
+                </span>
+
+                <span className="text-gray-300">
+                  Reviewer settlement
+                </span>
+              </div>
             </div>
 
-            {/* Current contract state */}
+{statusNumber === 2 && testingEligible !== true && (
+  <div className="mt-5 pt-5 border-t border-white/10">
+    <div className="flex items-start gap-3">
+      <AlertCircle className="w-4 h-4 text-yellow-400 mt-0.5" />
+
+      <div>
+        <div className="text-sm font-semibold text-white">
+          Company testing is not yet eligible
+        </div>
+
+        <div className="text-[10px] text-gray-500 mt-1 leading-relaxed">
+          The contribution has been merged, but the total reviewer
+          stake supporting Approve has not yet reached the
+          company-defined threshold.
+        </div>
+      </div>
+    </div>
+  </div>
+)}
+
+            {statusNumber === 2 && testingEligible === true && (
+              <div className="mt-5 pt-5 border-t border-white/10">
+                <div className="flex items-center justify-between gap-3 mb-3">
+                  <div>
+                    <div className="text-sm font-semibold text-white">
+                      Company Decision
+                    </div>
+
+                    <div className="text-[10px] text-gray-500 mt-1">
+                      {canDecide
+                        ? "The challenge period has expired. The registered company can now make the final decision."
+                        : challengeDeadline !== undefined &&
+                            challengeDeadline > 0n
+                          ? "Approval or rejection becomes available after the challenge period expires."
+                          : "Waiting for the merge verification and challenge period."}
+                    </div>
+                  </div>
+
+                  {challengeExpired && (
+                    <span
+                      className="text-[9px] px-2 py-1 rounded-full font-bold"
+                      style={{
+                        color: "#10b981",
+                        background: "rgba(16,185,129,0.1)",
+                        border:
+                          "1px solid rgba(16,185,129,0.25)",
+                      }}
+                    >
+                      CHALLENGE EXPIRED
+                    </span>
+                  )}
+                </div>
+
+                {!isCompany && (
+                  <div className="text-xs text-yellow-400 mb-3">
+                    Connect the registered company wallet to make the
+                    final decision.
+                  </div>
+                )}
+
+                {isCompany && !challengeExpired && (
+                  <div className="text-xs text-gray-500 flex items-center gap-2">
+                    <Clock className="w-3.5 h-3.5" />
+                    The challenge period is still active.
+                  </div>
+                )}
+
+                {canDecide && (
+                  <div className="flex flex-wrap gap-3">
+                    <button
+                      type="button"
+                      disabled={isDecisionPending}
+                      onClick={() => approvePR(prId)}
+                      className="flex items-center gap-2 px-5 py-3 rounded-xl text-sm font-semibold transition-all disabled:opacity-50 disabled:cursor-not-allowed"
+                      style={{
+                        background: "rgba(16,185,129,0.12)",
+                        border:
+                          "1px solid rgba(16,185,129,0.35)",
+                        color: "#34d399",
+                      }}
+                    >
+                      {isApproving ? (
+                        <>
+                          <Loader2 className="w-4 h-4 animate-spin" />
+                          Approving...
+                        </>
+                      ) : (
+                        <>
+                          <CheckCircle className="w-4 h-4" />
+                          Approve Contribution
+                        </>
+                      )}
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={isDecisionPending}
+                      onClick={() => rejectPR(prId)}
+                      className="flex items-center gap-2 px-5 py-3 rounded-xl text-sm font-semibold transition-all disabled:opacity-50 disabled:cursor-not-allowed"
+                      style={{
+                        background: "rgba(239,68,68,0.10)",
+                        border:
+                          "1px solid rgba(239,68,68,0.30)",
+                        color: "#f87171",
+                      }}
+                    >
+                      {isRejecting ? (
+                        <>
+                          <Loader2 className="w-4 h-4 animate-spin" />
+                          Rejecting...
+                        </>
+                      ) : (
+                        <>
+                          <X className="w-4 h-4" />
+                          Reject Contribution
+                        </>
+                      )}
+                    </button>
+                  </div>
+                )}
+
+                {(approveError || rejectError) && (
+                  <div className="mt-3 text-xs text-red-400 break-words">
+                    Transaction failed:{" "}
+                    {(approveError || rejectError)?.message ||
+                      "Unknown error"}
+                  </div>
+                )}
+
+                {(isApproveSuccess || isRejectSuccess) && (
+                  <div className="mt-3 text-xs text-green-400">
+                    Company decision confirmed on-chain.
+                  </div>
+                )}
+              </div>
+            )}
+
+{(statusNumber === 3 || statusNumber === 4) && settled !== true && (
+  <div className="mt-5 pt-5 border-t border-white/10">
+    <div className="flex items-center justify-between gap-3 mb-3">
+      <div>
+        <div className="text-sm font-semibold text-white">
+          Settlement
+        </div>
+
+        <div className="text-[10px] text-gray-500 mt-1">
+          Return the developer stake and settle reviewer
+          rewards or penalties according to the final company
+          decision.
+        </div>
+      </div>
+
+      <span
+        className="text-[9px] px-2 py-1 rounded-full font-bold"
+        style={{
+          color:
+            statusNumber === 3
+              ? "#a78bfa"
+              : "#f87171",
+          background:
+            statusNumber === 3
+              ? "rgba(139,92,246,0.1)"
+              : "rgba(239,68,68,0.1)",
+          border:
+            statusNumber === 3
+              ? "1px solid rgba(139,92,246,0.25)"
+              : "1px solid rgba(239,68,68,0.25)",
+        }}
+      >
+        {statusNumber === 3
+          ? "APPROVED"
+          : "REJECTED"}
+      </span>
+    </div>
+
+    <button
+      type="button"
+      disabled={!canSettle}
+      onClick={() => settlePR(prId)}
+      className="flex items-center gap-2 px-5 py-3 rounded-xl text-sm font-semibold transition-all disabled:opacity-50 disabled:cursor-not-allowed"
+      style={{
+        background: "rgba(139,92,246,0.12)",
+        border: "1px solid rgba(139,92,246,0.35)",
+        color: "#c4b5fd",
+      }}
+    >
+      {isSettling ? (
+        <>
+          <Loader2 className="w-4 h-4 animate-spin" />
+          Settling...
+        </>
+      ) : (
+        <>
+          <Coins className="w-4 h-4" />
+          Settle Contribution
+        </>
+      )}
+    </button>
+
+            {settleError && (
+              <div className="mt-3 text-xs text-red-400 break-words">
+                Settlement failed:{" "}
+                {settleError.message || "Unknown error"}
+              </div>
+            )}
+
+            {isSettleSuccess && settleTxHash && (
+              <div className="mt-3 rounded-xl border border-emerald-500/20 bg-emerald-500/5 px-4 py-3">
+                <div className="text-xs font-semibold text-emerald-400">
+                  Settlement confirmed on Sepolia
+                </div>
+
+                <a
+                  href={`https://sepolia.etherscan.io/tx/${settleTxHash}`}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="mt-1 inline-flex items-center gap-1 text-xs text-emerald-300 hover:text-emerald-200 underline"
+                >
+                  View settlement transaction
+                </a>
+
+                <div className="mt-1 text-[10px] text-gray-500 break-all">
+                  {settleTxHash}
+                </div>
+              </div>
+            )}
+
+            {isSettleSuccess && (
+              <div className="mt-3 text-xs text-green-400">
+                Settlement confirmed on-chain. The developer stake
+                was returned and reviewer outcomes were settled
+                according to the company's final decision.
+              </div>
+            )}
+          </div>
+        )}
+
+            {/* Contract state — always visible once the PR is loaded,
+                not just while a settlement is pending */}
             <div className="mt-5 pt-4 border-t border-white/10 flex flex-wrap gap-x-6 gap-y-2 text-[10px] text-gray-500">
               <span>
                 Contract status:{" "}
@@ -986,20 +1320,14 @@ function V3CompanyTestingInbox() {
               <span>
                 Developer stake:{" "}
                 <span className="text-gray-300">
-                  {developerStake !== undefined
-                    ? formatEther(developerStake)
-                    : "0"}{" "}
-                  ETH
+                  {formatEth(developerStake)} ETH
                 </span>
               </span>
 
               <span>
-                Reviewer pool:{" "}
+                Reviewer reward pool:{" "}
                 <span className="text-gray-300">
-                  {reviewerRewardPool !== undefined
-                    ? formatEther(reviewerRewardPool)
-                    : "0"}{" "}
-                  ETH
+                  {formatEth(reviewerRewardPool)} ETH
                 </span>
               </span>
             </div>
@@ -1007,7 +1335,7 @@ function V3CompanyTestingInbox() {
             {challengeDeadline !== undefined &&
               challengeDeadline > 0n && (
                 <div className="mt-3 text-[10px] text-gray-500">
-                  Challenge deadline recorded on-chain:{" "}
+                  Challenge deadline:{" "}
                   <span className="text-gray-300">
                     {new Date(
                       Number(challengeDeadline) * 1000
@@ -1015,82 +1343,88 @@ function V3CompanyTestingInbox() {
                   </span>
                 </div>
               )}
-          </div>
 
-          {/* Wallet information */}
-          <div className="mt-4 text-[10px] text-gray-600">
-            Connected wallet:{" "}
-            {address
-              ? `${address.slice(0, 8)}...${address.slice(-6)}`
-              : "Not connected"}
-            {" · "}
-            Company wallet:{" "}
-            {company
-              ? `${company.slice(0, 8)}...${company.slice(-6)}`
-              : "—"}
-            {isCompany && (
-              <span className="text-green-500 ml-2">
-                ✓ Company wallet
+            {/* Wallet information */}
+            <div className="mt-3 text-[10px] text-gray-600">
+              Connected wallet:{" "}
+              <span className="font-mono">
+                {formatAddress(address)}
               </span>
-            )}
+
+              {" · "}
+
+              Company wallet:{" "}
+              <span className="font-mono">
+                {formatAddress(company)}
+              </span>
+
+              {isCompany && (
+                <span className="text-green-500 ml-2">
+                  ✓ Registered company wallet
+                </span>
+              )}
+            </div>
           </div>
-        </>
+        </div>
       )}
     </div>
   );
 }
-//────────────────────────────────────────────────────────
+
 export function CompanyPage() {
   const { address, isConnected } = useAccount();
   const { user: githubUser } = useGitHubAuth();
 
-  if (!isConnected || !address) {
-    return <CompanyGate />;
+  const [prIdInput, setPrIdInput] = useState("2");
+
+  const prId =
+    prIdInput.trim() && /^\d+$/.test(prIdInput.trim())
+      ? BigInt(prIdInput.trim())
+      : 0n;
+
+  if (!isConnected || !address) {    return <CompanyGate />;
   }
 
   return (
     <div className="relative z-10 py-12 px-6 max-w-6xl mx-auto space-y-8">
-      {/* Header */}
-      <div className="flex items-start justify-between gap-6">
-        <div>
-          <div className="inline-flex items-center gap-2 glass px-4 py-2 rounded-full mb-4">
-            <Building2 className="w-4 h-4 text-[#00f0ff]" />
-            <span
-              className="text-sm"
-              style={{ fontFamily: "var(--font-mono)" }}
-            >
-              Company Portal
-            </span>
-          </div>
+      <div>
+        <div className="inline-flex items-center gap-2 glass px-4 py-2 rounded-full mb-4">
+          <Building2 className="w-4 h-4 text-[#00f0ff]" />
 
-          <h1
-            className="text-4xl font-bold mb-2"
-            style={{ fontFamily: "var(--font-display)" }}
+          <span
+            className="text-sm"
+            style={{ fontFamily: "var(--font-mono)" }}
           >
-            {githubUser ? (
-              <>
-                Welcome,{" "}
-                <span className="gradient-text">
-                  @{githubUser.login}
-                </span>
-              </>
-            ) : (
-              <span className="gradient-text">
-                Company Testing Portal
-              </span>
-            )}
-          </h1>
-
-          <p className="text-gray-400 max-w-3xl leading-relaxed">
-            Review GitHub contributions after they receive sufficient
-            reviewer-backed stake. A contribution becomes eligible for
-            company testing when the company-defined reviewer-stake
-            threshold is reached.
-          </p>
+            Company Portal
+          </span>
         </div>
+
+        <h1
+          className="text-4xl font-bold mb-2"
+          style={{ fontFamily: "var(--font-display)" }}
+        >
+          {githubUser ? (
+            <>
+              Welcome,{" "}
+              <span className="gradient-text">
+                @{githubUser.login}
+              </span>
+            </>
+          ) : (
+            <span className="gradient-text">
+              Company Testing Portal
+            </span>
+          )}
+        </h1>
+
+        <p className="text-gray-400 max-w-3xl leading-relaxed">
+          Configure reviewer incentives for registered GitHub
+          contributions, monitor reviewer-backed signals, and make the
+          final company decision after merge verification and the
+          challenge period.
+        </p>
       </div>
 
-      {/* How DevTrust v3 Works */}
       <div
         className="rounded-2xl p-6 border"
         style={{
@@ -1120,31 +1454,37 @@ export function CompanyPage() {
           </span>
         </div>
 
-        <div className="grid md:grid-cols-4 gap-5">
+        <div className="grid md:grid-cols-5 gap-5">
           {[
             {
               step: "1",
-              icon: Plus,
-              label: "Contribution Registered",
+              icon: GitBranch,
+              label: "Developer Registers",
               desc: "A developer registers a GitHub pull request and deposits the required developer stake.",
             },
             {
               step: "2",
-              icon: Shield,
-              label: "Reviewer Staking",
-              desc: "Reviewers stake ETH and vote on the contribution.",
+              icon: Settings,
+              label: "Company Configures",
+              desc: "The connected company wallet sets the reviewer reward pool and approved-stake threshold.",
             },
             {
               step: "3",
-              icon: CheckCircle,
-              label: "Testing Eligibility",
-              desc: "The contribution becomes eligible for company testing once the required total reviewer stake is reached.",
+              icon: Shield,
+              label: "Reviewers Stake",
+              desc: "Independent reviewers stake ETH behind Approve or Reject votes.",
             },
             {
               step: "4",
-              icon: GitBranch,
-              label: "Merge Verification",
-              desc: "After testing, the GitHub merge is verified by the oracle before the challenge period begins.",
+              icon: CheckCircle,
+              label: "Testing Eligibility",
+              desc: "Only Approve-side reviewer stake counts toward the company-defined testing threshold.",
+            },
+            {
+              step: "5",
+              icon: Activity,
+              label: "Final Decision",
+              desc: "After merge verification and the challenge period, the company approves or rejects and settlement distributes outcomes.",
             },
           ].map((s) => {
             const Icon = s.icon;
@@ -1181,10 +1521,13 @@ export function CompanyPage() {
         </div>
       </div>
 
-      {/* Live V3 Company Inbox */}
-      <V3CompanyTestingInbox />
+      <ConfigureContribution
+  prIdInput={prIdInput}
+  setPrIdInput={setPrIdInput}
+/>
 
-      {/* Company wallet */}
+      <V3CompanyTestingInbox  prId={prId} />
+
       <div
         className="glass rounded-xl px-5 py-4 flex flex-wrap items-center justify-between gap-3"
         style={{
@@ -1196,12 +1539,11 @@ export function CompanyPage() {
 
           <div>
             <div className="text-xs text-gray-500">
-              Connected Company Wallet
+              Connected Company / Maintainer Wallet
             </div>
 
             <div className="text-sm text-white font-mono">
-              {address.slice(0, 8)}...
-              {address.slice(-6)}
+              {formatAddress(address)}
             </div>
           </div>
         </div>

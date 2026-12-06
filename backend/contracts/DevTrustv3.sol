@@ -6,35 +6,57 @@ pragma solidity ^0.8.28;
  *
  * Decentralized Peer-Staking / Proof-of-Skill MVP
  *
- * V3 additions:
+ * V3 workflow:
  *
- * 1. Company-defined minimum total reviewer stake per PR.
- * 2. PR becomes eligible for company testing only after
- *    the reviewer-stake threshold is reached.
- * 3. Challenge period begins only after:
- *       reviewer threshold reached
- *       +
- *       GitHub merge verified by oracle.
- * 4. Challenge period is configurable at deployment.
+ * 1. Developer registers a GitHub pull request and pays ONLY
+ *    the developer stake.
  *
- * Example deployments:
+ * 2. Company / maintainer configures the PR by:
+ *      - becoming the company wallet for that PR
+ *      - funding the reviewer reward pool
+ *      - defining the minimum TOTAL APPROVE STAKE required
+ *        before the PR becomes eligible for company testing.
  *
- *   Real configuration:
- *       challengePeriod = 86400 seconds (24 hours)
+ * 3. Reviewers independently stake ETH and vote:
+ *      true  = Approve
+ *      false = Reject
  *
- *   Demo configuration:
- *       challengePeriod = 120 seconds (2 minutes)
+ * 4. ONLY APPROVE stakes count toward the company-defined
+ *    approval threshold.
  *
- * Existing v2 functionality is preserved:
+ * 5. Once total approve stake reaches the threshold:
+ *      testingEligible = true
  *
- * - Developer staking
- * - Reviewer staking/voting
- * - GitHub oracle merge verification
- * - Company approval/rejection
- * - Reviewer rewards/slashing
- * - Developer reputation
- * - Proof-of-Skill SBT
- * - Legacy record/stake/reward functions
+ *    This does NOT automatically approve the PR.
+ *    It only means the contribution has enough reviewer-backed
+ *    approval stake to be considered by the company.
+ *
+ * 6. The GitHub oracle verifies that the PR was merged.
+ *
+ * 7. The challenge period begins after the GitHub merge
+ *    is verified.
+ *
+ * 8. After the challenge period, the company / maintainer
+ *    makes the final approval or rejection decision.
+ *
+ * 9. Settlement:
+ *
+ *    Company APPROVES:
+ *      - Approve reviewers: stake returned + reward
+ *      - Reject reviewers: stake slashed
+ *      - Developer: stake returned
+ *      - Developer reputation increased
+ *      - Proof-of-Skill SBT minted
+ *
+ *    Company REJECTS:
+ *      - Reject reviewers: stake returned + reward
+ *      - Approve reviewers: stake slashed
+ *      - Developer: stake returned
+ *      - No reputation increase
+ *      - No SBT
+ *
+ * Existing legacy record, generic stake, reward, slash and
+ * SBT functionality is preserved.
  */
 contract DevTrust {
 
@@ -50,18 +72,25 @@ contract DevTrust {
     address public treasury;
 
     modifier onlyOwner() {
-        require(msg.sender == owner, "Not owner");
+        require(
+            msg.sender == owner,
+            "Not owner"
+        );
         _;
     }
 
     modifier onlyOracle() {
-        require(msg.sender == oracle, "Not oracle");
+        require(
+            msg.sender == oracle,
+            "Not oracle"
+        );
         _;
     }
 
     modifier onlyOwnerOrOracle() {
         require(
-            msg.sender == owner || msg.sender == oracle,
+            msg.sender == owner ||
+            msg.sender == oracle,
             "Not authorized"
         );
         _;
@@ -109,19 +138,27 @@ contract DevTrust {
         string repository,
         uint256 prNumber,
         address indexed developer,
-        uint256 developerStake,
-        uint256 reviewerRewardPool,
-        uint256 minReviewerStake
+        uint256 developerStake
     );
 
     /**
-     * Emitted once when total reviewer stake first reaches
-     * the company-defined minimum threshold.
+     * Emitted when the company configures a PR.
      */
-    event ReviewerStakeThresholdReached(
+    event PRConfigured(
         uint256 indexed prId,
-        uint256 totalReviewerStake,
-        uint256 minReviewerStake
+        address indexed company,
+        uint256 reviewerRewardPool,
+        uint256 minApprovalStake
+    );
+
+    /**
+     * Emitted once when total APPROVE stake first reaches
+     * the company-defined approval threshold.
+     */
+    event ApprovalStakeThresholdReached(
+        uint256 indexed prId,
+        uint256 totalApproveStake,
+        uint256 minApprovalStake
     );
 
     event PRMergeVerified(
@@ -202,7 +239,7 @@ contract DevTrust {
     /**
      * The challenge period is supplied during deployment.
      *
-     * Example:
+     * Examples:
      *
      *   86400 = 24 hours
      *   120   = 2 minutes
@@ -383,30 +420,59 @@ contract DevTrust {
 
         address developer;
 
+        /**
+         * ETH deposited by the developer.
+         *
+         * This is now ONLY the developer stake.
+         */
         uint256 developerStake;
 
+        /**
+         * ETH deposited by the company / maintainer
+         * specifically for rewarding correct reviewers.
+         */
         uint256 reviewerRewardPool;
 
+        /**
+         * Total stake deposited by all reviewers.
+         */
         uint256 totalReviewerStake;
+
+        /**
+         * Total stake from reviewers who voted APPROVE.
+         *
+         * This is the amount used for the company's
+         * approval threshold.
+         */
+        uint256 totalApproveStake;
+
+        /**
+         * Total stake from reviewers who voted REJECT.
+         *
+         * This is informational and does NOT contribute
+         * to testing eligibility.
+         */
+        uint256 totalRejectStake;
 
         uint256 reviewerCount;
 
         /**
-         * Minimum total reviewer stake specified by
-         * the company for this PR.
+         * Minimum TOTAL APPROVE stake required before
+         * the PR becomes eligible for company testing.
          */
-        uint256 minReviewerStake;
+        uint256 minApprovalStake;
 
         /**
-         * Becomes true once totalReviewerStake reaches
-         * minReviewerStake.
-         *
-         * This means the PR is eligible for company testing.
+         * True once totalApproveStake >= minApprovalStake.
          */
         bool testingEligible;
 
         PRStatus status;
 
+        /**
+         * Company / maintainer wallet configured by
+         * the company itself.
+         */
         address company;
 
         uint256 createdAt;
@@ -436,6 +502,10 @@ contract DevTrust {
 
         uint256 stake;
 
+        /**
+         * true  = Approve
+         * false = Reject
+         */
         bool approveVote;
 
         bool settled;
@@ -456,16 +526,24 @@ contract DevTrust {
     //                     CONFIGURATION
     // ============================================================
 
-    uint256 public constant MIN_DEVELOPER_STAKE =
+    /**
+     * Minimum amount any ONE reviewer must stake.
+     *
+     * This is different from minApprovalStake.
+     */
+    uint256 public constant MIN_REVIEWER_STAKE =
         0.001 ether;
 
-    uint256 public constant MIN_REVIEWER_STAKE =
+    /**
+     * Minimum amount the developer must stake.
+     */
+    uint256 public constant MIN_DEVELOPER_STAKE =
         0.001 ether;
 
     /**
      * Configured during deployment.
      *
-     * Example:
+     * Examples:
      *   86400 = 24 hours
      *   120   = 2 minutes
      */
@@ -521,23 +599,22 @@ contract DevTrust {
     /**
      * Developer registers a GitHub PR.
      *
-     * msg.value consists of:
+     * IMPORTANT:
      *
-     * developer stake
-     * +
-     * reviewer reward pool
+     * The developer pays ONLY the developer stake.
      *
-     * The company also specifies the minimum total reviewer
-     * stake required before the PR becomes eligible for
-     * company testing.
+     * The developer does NOT:
+     *   - choose the company wallet
+     *   - fund the reviewer reward pool
+     *   - choose the approval threshold
+     *
+     * Those values are configured later by the company /
+     * maintainer through configurePR().
      */
     function registerPR(
         string calldata repository,
         uint256 prNumber,
-        string calldata prUrl,
-        address company,
-        uint256 reviewerRewardPool,
-        uint256 minReviewerStake
+        string calldata prUrl
     )
         external
         payable
@@ -559,33 +636,7 @@ contract DevTrust {
         );
 
         require(
-            company != address(0),
-            "Invalid company"
-        );
-
-        /**
-         * A meaningful reviewer threshold must be at least
-         * the minimum stake required from one reviewer.
-         */
-        require(
-            minReviewerStake >= MIN_REVIEWER_STAKE,
-            "Reviewer threshold too small"
-        );
-
-        require(
-            msg.value >=
-                MIN_DEVELOPER_STAKE +
-                reviewerRewardPool,
-            "Insufficient ETH"
-        );
-
-        uint256 developerStake =
-            msg.value -
-            reviewerRewardPool;
-
-        require(
-            developerStake >=
-                MIN_DEVELOPER_STAKE,
+            msg.value >= MIN_DEVELOPER_STAKE,
             "Developer stake too small"
         );
 
@@ -598,14 +649,16 @@ contract DevTrust {
             prNumber: prNumber,
             prUrl: prUrl,
             developer: msg.sender,
-            developerStake: developerStake,
-            reviewerRewardPool: reviewerRewardPool,
+            developerStake: msg.value,
+            reviewerRewardPool: 0,
             totalReviewerStake: 0,
+            totalApproveStake: 0,
+            totalRejectStake: 0,
             reviewerCount: 0,
-            minReviewerStake: minReviewerStake,
+            minApprovalStake: 0,
             testingEligible: false,
             status: PRStatus.OPEN,
-            company: company,
+            company: address(0),
             createdAt: block.timestamp,
             mergedAt: 0,
             challengeDeadline: 0,
@@ -618,18 +671,94 @@ contract DevTrust {
             repository,
             prNumber,
             msg.sender,
-            developerStake,
-            reviewerRewardPool,
-            minReviewerStake
+            msg.value
         );
 
         emit DeveloperStakeDeposited(
             prId,
             msg.sender,
-            developerStake
+            msg.value
         );
 
         return prId;
+    }
+
+
+    // ============================================================
+    //                 COMPANY PR CONFIGURATION
+    // ============================================================
+
+    /**
+     * Company / maintainer configures an open PR.
+     *
+     * msg.sender becomes the company wallet for that PR.
+     *
+     * The company supplies:
+     *
+     * 1. reviewerRewardPool
+     *      ETH reserved for rewarding reviewers whose vote
+     *      matches the company's final decision.
+     *
+     * 2. minApprovalStake
+     *      Total APPROVE stake required before the PR becomes
+     *      eligible for company testing.
+     *
+     * The ETH sent with this transaction must equal the
+     * reviewer reward pool exactly.
+     */
+    function configurePR(
+        uint256 prId,
+        uint256 minApprovalStake
+    )
+        external
+        payable
+    {
+        PullRequest storage pr =
+            pullRequests[prId];
+
+        require(
+            pr.id != 0,
+            "PR does not exist"
+        );
+
+        require(
+            pr.status == PRStatus.OPEN,
+            "PR not open"
+        );
+
+        require(
+            pr.company == address(0),
+            "PR already configured"
+        );
+
+        require(
+            msg.sender != pr.developer,
+            "Developer cannot be company"
+        );
+
+        require(
+            minApprovalStake >= MIN_REVIEWER_STAKE,
+            "Approval threshold too small"
+        );
+
+        require(
+            msg.value > 0,
+            "Reward pool required"
+        );
+
+        pr.company = msg.sender;
+
+        pr.reviewerRewardPool = msg.value;
+
+        pr.minApprovalStake =
+            minApprovalStake;
+
+        emit PRConfigured(
+            prId,
+            msg.sender,
+            msg.value,
+            minApprovalStake
+        );
     }
 
 
@@ -640,13 +769,14 @@ contract DevTrust {
     /**
      * Reviewer stakes ETH and votes on the PR.
      *
-     * true  = reviewer believes contribution deserves approval
-     * false = reviewer believes contribution should be rejected
+     * true  = APPROVE
+     * false = REJECT
      *
-     * Reviewer staking does NOT start the challenge period.
+     * ONLY APPROVE STAKES contribute toward the company's
+     * minimum approval stake threshold.
      *
-     * Once total reviewer stake reaches the company-defined
-     * threshold, the PR becomes eligible for company testing.
+     * REJECT stakes are still recorded and displayed as a
+     * negative reviewer signal.
      */
     function stakeOnPR(
         uint256 prId,
@@ -659,13 +789,28 @@ contract DevTrust {
             pullRequests[prId];
 
         require(
+            pr.id != 0,
+            "PR does not exist"
+        );
+
+        require(
             pr.status == PRStatus.OPEN,
             "PR not open for review"
         );
 
         require(
+            pr.company != address(0),
+            "PR not configured"
+        );
+
+        require(
             msg.sender != pr.developer,
             "Developer cannot review own PR"
+        );
+
+        require(
+            msg.sender != pr.company,
+            "Company cannot review own PR"
         );
 
         require(
@@ -696,7 +841,20 @@ contract DevTrust {
         );
 
         pr.reviewerCount += 1;
-        pr.totalReviewerStake += msg.value;
+
+        pr.totalReviewerStake +=
+            msg.value;
+
+        if (approveVote) {
+
+            pr.totalApproveStake +=
+                msg.value;
+
+        } else {
+
+            pr.totalRejectStake +=
+                msg.value;
+        }
 
         emit ReviewerStaked(
             prId,
@@ -706,23 +864,22 @@ contract DevTrust {
         );
 
         /**
-         * Threshold is crossed for the first time.
+         * IMPORTANT:
          *
-         * This only makes the PR eligible for company testing.
-         * It does NOT approve the PR and does NOT start the
-         * challenge period.
+         * Only total APPROVE stake is compared with
+         * minApprovalStake.
          */
         if (
             !pr.testingEligible &&
-            pr.totalReviewerStake >=
-                pr.minReviewerStake
+            pr.totalApproveStake >=
+                pr.minApprovalStake
         ) {
             pr.testingEligible = true;
 
-            emit ReviewerStakeThresholdReached(
+            emit ApprovalStakeThresholdReached(
                 prId,
-                pr.totalReviewerStake,
-                pr.minReviewerStake
+                pr.totalApproveStake,
+                pr.minApprovalStake
             );
         }
     }
@@ -792,16 +949,11 @@ contract DevTrust {
     /**
      * Backend/oracle confirms that GitHub merged the PR.
      *
-     * V3 rule:
-     *
      * The PR must already have reached the company's
-     * minimum reviewer-stake threshold.
-     *
-     * Therefore an under-threshold PR cannot enter the
-     * MERGED/challenge-period stage.
+     * APPROVE STAKE threshold.
      *
      * The oracle only verifies the GitHub merge fact.
-     * It does NOT make the company's final decision.
+     * It does NOT approve or reject the contribution.
      */
     function verifyPRMerged(
         uint256 prId,
@@ -814,19 +966,29 @@ contract DevTrust {
             pullRequests[prId];
 
         require(
+            pr.id != 0,
+            "PR does not exist"
+        );
+
+        require(
             pr.status == PRStatus.OPEN,
             "Invalid PR status"
         );
 
         require(
-            pr.testingEligible,
-            "Reviewer threshold not reached"
+            pr.company != address(0),
+            "PR not configured"
         );
 
         require(
-            pr.totalReviewerStake >=
-                pr.minReviewerStake,
-            "Reviewer stake below threshold"
+            pr.testingEligible,
+            "Approval threshold not reached"
+        );
+
+        require(
+            pr.totalApproveStake >=
+                pr.minApprovalStake,
+            "Approval stake below threshold"
         );
 
         require(
@@ -841,11 +1003,8 @@ contract DevTrust {
             block.timestamp;
 
         /**
-         * Challenge period starts ONLY NOW.
-         *
-         * It does not start when reviewers stake.
-         * It does not start when threshold is reached.
-         * It starts when the oracle verifies the GitHub merge.
+         * Challenge period starts only after the GitHub
+         * merge has been verified.
          */
         pr.challengeDeadline =
             block.timestamp +
@@ -870,11 +1029,8 @@ contract DevTrust {
     /**
      * Company approves a merged PR.
      *
-     * Approval requires:
-     *
-     * - PR was merged
-     * - reviewer threshold was reached
-     * - challenge period has ended
+     * The company has independently evaluated/tested the
+     * contribution after it became eligible.
      */
     function approvePR(
         uint256 prId
@@ -883,6 +1039,11 @@ contract DevTrust {
     {
         PullRequest storage pr =
             pullRequests[prId];
+
+        require(
+            pr.id != 0,
+            "PR does not exist"
+        );
 
         require(
             msg.sender == pr.company,
@@ -900,9 +1061,9 @@ contract DevTrust {
         );
 
         require(
-            pr.totalReviewerStake >=
-                pr.minReviewerStake,
-            "Reviewer threshold not reached"
+            pr.totalApproveStake >=
+                pr.minApprovalStake,
+            "Approval threshold not reached"
         );
 
         require(
@@ -923,9 +1084,6 @@ contract DevTrust {
 
     /**
      * Company rejects a merged PR.
-     *
-     * Rejection is also available only after the challenge
-     * period, matching the v2 lifecycle.
      */
     function rejectPR(
         uint256 prId
@@ -934,6 +1092,11 @@ contract DevTrust {
     {
         PullRequest storage pr =
             pullRequests[prId];
+
+        require(
+            pr.id != 0,
+            "PR does not exist"
+        );
 
         require(
             msg.sender == pr.company,
@@ -951,9 +1114,9 @@ contract DevTrust {
         );
 
         require(
-            pr.totalReviewerStake >=
-                pr.minReviewerStake,
-            "Reviewer threshold not reached"
+            pr.totalApproveStake >=
+                pr.minApprovalStake,
+            "Approval threshold not reached"
         );
 
         require(
@@ -976,6 +1139,24 @@ contract DevTrust {
     //                         SETTLEMENT
     // ============================================================
 
+    /**
+     * Settles a finalized PR.
+     *
+     * Correct reviewers:
+     *      stake returned + equal share of reward pool
+     *
+     * Incorrect reviewers:
+     *      stake transferred to treasury
+     *
+     * Developer:
+     *      stake returned in both outcomes.
+     *
+     * Approved:
+     *      reputation + SBT
+     *
+     * Rejected:
+     *      no reputation + no SBT
+     */
     function settlePR(
         uint256 prId
     )
@@ -983,6 +1164,11 @@ contract DevTrust {
     {
         PullRequest storage pr =
             pullRequests[prId];
+
+        require(
+            pr.id != 0,
+            "PR does not exist"
+        );
 
         require(
             pr.status == PRStatus.APPROVED ||
@@ -1004,12 +1190,82 @@ contract DevTrust {
         uint256 totalReviewerStake =
             pr.totalReviewerStake;
 
+        /**
+         * Mark settled BEFORE making external calls.
+         */
         pr.settled = true;
 
+        _returnDeveloperStake(
+            prId
+        );
+
+        /**
+         * Reviewers whose vote matches the company's
+         * final decision are considered correct.
+         */
+        uint256 correctReviewerCount =
+            _countCorrectReviewers(
+                prId,
+                approved
+            );
+
+        uint256 rewardPerReviewer = 0;
+
+        if (
+            correctReviewerCount > 0 &&
+            pr.reviewerRewardPool > 0
+        ) {
+            rewardPerReviewer =
+                pr.reviewerRewardPool /
+                correctReviewerCount;
+        }
+
+        uint256 distributedReward =
+            _settleReviewers(
+                prId,
+                approved,
+                rewardPerReviewer
+            );
+
+        /**
+         * Any integer-division remainder that could not be
+         * distributed is returned to the company.
+         */
+        uint256 remainingRewardPool =
+            pr.reviewerRewardPool -
+            distributedReward;
+
+        pr.reviewerRewardPool = 0;
+
+        if (remainingRewardPool > 0) {
+
+            _returnRewardPoolToCompany(
+                pr.company,
+                remainingRewardPool
+            );
+        }
+
+        /**
+         * Developer success only happens when the COMPANY
+         * approves the contribution.
+         */
         if (approved) {
-            _settleApprovedPR(prId);
-        } else {
-            _settleRejectedPR(prId);
+
+            address developer =
+                pr.developer;
+
+            reputation[developer] +=
+                REPUTATION_PER_SUCCESS;
+
+            emit DeveloperReputationUpdated(
+                developer,
+                reputation[developer]
+            );
+
+            _mintSkillSBT(
+                developer,
+                prId
+            );
         }
 
         pr.status =
@@ -1025,115 +1281,16 @@ contract DevTrust {
 
 
     // ============================================================
-    //                 APPROVED PR SETTLEMENT
+    //                COUNT CORRECT REVIEWERS
     // ============================================================
 
-    function _settleApprovedPR(
-        uint256 prId
-    )
-        internal
-    {
-        PullRequest storage pr =
-            pullRequests[prId];
-
-        address developer =
-            pr.developer;
-
-        _returnDeveloperStake(
-            prId
-        );
-
-        uint256 approvingReviewers =
-            _countApprovingReviewers(
-                prId
-            );
-
-        uint256 rewardPerReviewer = 0;
-
-        if (
-            approvingReviewers > 0 &&
-            pr.reviewerRewardPool > 0
-        ) {
-            rewardPerReviewer =
-                pr.reviewerRewardPool /
-                approvingReviewers;
-        }
-
-        _settleApprovedReviewers(
-            prId,
-            rewardPerReviewer
-        );
-
-        pr.reviewerRewardPool = 0;
-
-        reputation[developer] +=
-            REPUTATION_PER_SUCCESS;
-
-        emit DeveloperReputationUpdated(
-            developer,
-            reputation[developer]
-        );
-
-        _mintSkillSBT(
-            developer,
-            prId
-        );
-    }
-
-
-    // ============================================================
-    //                REJECTED PR SETTLEMENT
-    // ============================================================
-
-    function _settleRejectedPR(
-        uint256 prId
-    )
-        internal
-    {
-        PullRequest storage pr =
-            pullRequests[prId];
-
-        _returnDeveloperStake(
-            prId
-        );
-
-        address[] storage reviewers =
-            reviewerList[prId];
-
-        for (
-            uint256 i = 0;
-            i < reviewers.length;
-            i++
-        ) {
-            address reviewer =
-                reviewers[i];
-
-            Review storage review =
-                reviews[prId][reviewer];
-
-            if (review.settled) {
-                continue;
-            }
-
-            review.settled = true;
-
-            _slashReviewer(
-                prId,
-                reviewer,
-                review
-            );
-        }
-
-        pr.reviewerRewardPool = 0;
-    }
-
-
-    // ============================================================
-    //              COUNT APPROVING REVIEWERS
-    // ============================================================
-
-    function _countApprovingReviewers(
-        uint256 prId
+    /**
+     * Counts reviewers whose vote matches the company's
+     * final decision.
+     */
+    function _countCorrectReviewers(
+        uint256 prId,
+        bool companyApproved
     )
         internal
         view
@@ -1147,9 +1304,12 @@ contract DevTrust {
             i < reviewers.length;
             i++
         ) {
+            Review storage review =
+                reviews[prId][reviewers[i]];
+
             if (
-                reviews[prId][reviewers[i]]
-                    .approveVote
+                review.approveVote ==
+                companyApproved
             ) {
                 count++;
             }
@@ -1158,14 +1318,20 @@ contract DevTrust {
 
 
     // ============================================================
-    //              SETTLE APPROVED REVIEWERS
+    //                 SETTLE ALL REVIEWERS
     // ============================================================
 
-    function _settleApprovedReviewers(
+    /**
+     * Returns the amount of reviewer reward actually
+     * distributed.
+     */
+    function _settleReviewers(
         uint256 prId,
+        bool companyApproved,
         uint256 rewardPerReviewer
     )
         internal
+        returns (uint256 distributedReward)
     {
         address[] storage reviewers =
             reviewerList[prId];
@@ -1187,14 +1353,27 @@ contract DevTrust {
 
             review.settled = true;
 
-            if (review.approveVote) {
+            /**
+             * Reviewer is correct when their vote matches
+             * the company's final decision.
+             */
+            if (
+                review.approveVote ==
+                companyApproved
+            ) {
+
+                uint256 reward =
+                    rewardPerReviewer;
 
                 _returnReviewerStakeAndReward(
                     prId,
                     reviewer,
                     review,
-                    rewardPerReviewer
+                    reward
                 );
+
+                distributedReward +=
+                    reward;
 
             } else {
 
@@ -1230,6 +1409,9 @@ contract DevTrust {
         address developer =
             pr.developer;
 
+        /**
+         * Clear state before external transfer.
+         */
         pr.developerStake = 0;
 
         (bool paid,) =
@@ -1265,6 +1447,9 @@ contract DevTrust {
         uint256 stakeAmount =
             review.stake;
 
+        /**
+         * Clear state before external transfer.
+         */
         review.stake = 0;
 
         uint256 total =
@@ -1304,6 +1489,9 @@ contract DevTrust {
         uint256 amount =
             review.stake;
 
+        /**
+         * Clear state before external transfer.
+         */
         review.stake = 0;
 
         if (amount == 0) {
@@ -1329,6 +1517,38 @@ contract DevTrust {
 
 
     // ============================================================
+    //              RETURN UNUSED REWARD POOL
+    // ============================================================
+
+    /**
+     * If there are no correct reviewers, or integer division
+     * leaves a small remainder, that unused company-funded
+     * reward pool is returned to the company.
+     */
+    function _returnRewardPoolToCompany(
+        address company,
+        uint256 amount
+    )
+        internal
+    {
+        require(
+            company != address(0),
+            "Invalid company"
+        );
+
+        (bool paid,) =
+            payable(company).call{
+                value: amount
+            }("");
+
+        require(
+            paid,
+            "Reward pool refund failed"
+        );
+    }
+
+
+    // ============================================================
     //                    SBT IMPLEMENTATION
     // ============================================================
 
@@ -1344,7 +1564,8 @@ contract DevTrust {
         sbtOwner[tokenId] =
             developer;
 
-        sbtBalance[developer] += 1;
+        sbtBalance[developer] +=
+            1;
 
         tokenPR[tokenId] =
             prId;
@@ -1484,11 +1705,13 @@ contract DevTrust {
 
 
     /**
-     * Existing v2 getter preserved exactly.
+     * Existing staking getter.
      *
-     * The v3 threshold is exposed separately through
-     * getPRThreshold(), so existing frontend code that
-     * expects four values does not need to break.
+     * Returns:
+     *   developer stake
+     *   reviewer reward pool
+     *   total reviewer stake
+     *   reviewer count
      */
     function getPRStaking(
         uint256 prId
@@ -1515,7 +1738,47 @@ contract DevTrust {
 
 
     /**
-     * V3 threshold information.
+     * Returns the approval/rejection stake split.
+     *
+     * totalApproveStake:
+     *      counts toward testing eligibility.
+     *
+     * totalRejectStake:
+     *      informational negative signal.
+     */
+    function getPRReviewerVotes(
+        uint256 prId
+    )
+        external
+        view
+        returns (
+            uint256 totalApproveStake,
+            uint256 totalRejectStake,
+            uint256 totalReviewerStake,
+            uint256 reviewerCount
+        )
+    {
+        PullRequest storage pr =
+            pullRequests[prId];
+
+        return (
+            pr.totalApproveStake,
+            pr.totalRejectStake,
+            pr.totalReviewerStake,
+            pr.reviewerCount
+        );
+    }
+
+
+    /**
+     * V3 approval threshold information.
+     *
+     * IMPORTANT:
+     *
+     * minApprovalStake means:
+     * total APPROVE stake required.
+     *
+     * It does NOT mean total reviewer stake.
      */
     function getPRThreshold(
         uint256 prId
@@ -1523,7 +1786,7 @@ contract DevTrust {
         external
         view
         returns (
-            uint256 minReviewerStake,
+            uint256 minApprovalStake,
             bool testingEligible
         )
     {
@@ -1531,17 +1794,15 @@ contract DevTrust {
             pullRequests[prId];
 
         return (
-            pr.minReviewerStake,
+            pr.minApprovalStake,
             pr.testingEligible
         );
     }
 
 
     /**
-     * Convenience function for the company dashboard.
-     *
-     * Returns whether the PR currently has enough reviewer
-     * stake to be considered for company testing.
+     * Returns whether enough APPROVE stake has been
+     * accumulated for company consideration.
      */
     function isEligibleForTesting(
         uint256 prId
@@ -1558,7 +1819,11 @@ contract DevTrust {
 
 
     /**
-     * Returns all threshold-related information.
+     * Returns:
+     *
+     * totalApproveStake
+     * minApprovalStake
+     * testingEligible
      */
     function getTestingEligibility(
         uint256 prId
@@ -1566,8 +1831,8 @@ contract DevTrust {
         external
         view
         returns (
-            uint256 totalReviewerStake,
-            uint256 minReviewerStake,
+            uint256 totalApproveStake,
+            uint256 minApprovalStake,
             bool testingEligible
         )
     {
@@ -1575,8 +1840,8 @@ contract DevTrust {
             pullRequests[prId];
 
         return (
-            pr.totalReviewerStake,
-            pr.minReviewerStake,
+            pr.totalApproveStake,
+            pr.minApprovalStake,
             pr.testingEligible
         );
     }
@@ -1652,6 +1917,41 @@ contract DevTrust {
     }
 
 
+    /**
+     * Detailed PR staking information for dashboards.
+     */
+    function getPRDetails(
+        uint256 prId
+    )
+        external
+        view
+        returns (
+            uint256 developerStake,
+            uint256 reviewerRewardPool,
+            uint256 totalReviewerStake,
+            uint256 totalApproveStake,
+            uint256 totalRejectStake,
+            uint256 reviewerCount,
+            uint256 minApprovalStake,
+            bool testingEligible
+        )
+    {
+        PullRequest storage pr =
+            pullRequests[prId];
+
+        return (
+            pr.developerStake,
+            pr.reviewerRewardPool,
+            pr.totalReviewerStake,
+            pr.totalApproveStake,
+            pr.totalRejectStake,
+            pr.reviewerCount,
+            pr.minApprovalStake,
+            pr.testingEligible
+        );
+    }
+
+
     // ============================================================
     //                     ADMIN FUNCTIONS
     // ============================================================
@@ -1699,8 +1999,8 @@ contract DevTrust {
     /**
      * Change challenge period for future PRs.
      *
-     * Existing merged PRs retain the deadline that was
-     * calculated when their merge was verified.
+     * Existing merged PRs retain their already calculated
+     * challenge deadline.
      */
     function setChallengePeriod(
         uint256 newPeriod
@@ -1727,6 +2027,13 @@ contract DevTrust {
     //                  EMERGENCY WITHDRAW
     // ============================================================
 
+    /**
+     * Emergency owner withdrawal.
+     *
+     * This should be treated as an administrative/emergency
+     * function. Normal PR settlement should occur through
+     * settlePR().
+     */
     function emergencyWithdraw(
         uint256 amount
     )
@@ -1787,6 +2094,11 @@ contract DevTrust {
     }
 
 
+    /**
+     * Legacy generic reward function.
+     *
+     * New PR workflow should use settlePR().
+     */
     function reward(
         address developer
     )
@@ -1825,6 +2137,15 @@ contract DevTrust {
     //                     RECEIVE ETH
     // ============================================================
 
+    /**
+     * Allows the contract to receive ETH directly.
+     *
+     * Normal PR funding should use:
+     *
+     *   registerPR()
+     *   configurePR()
+     *   stakeOnPR()
+     */
     receive()
         external
         payable

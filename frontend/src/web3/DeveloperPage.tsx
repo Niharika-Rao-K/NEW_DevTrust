@@ -26,6 +26,8 @@ import {
   CONTRACT_ADDRESS,
   CONTRACT_ABI,
 } from "./constants";
+import { useRegisterPR } from "./hooks";
+
 
 /* -------------------------------------------------------------------------- */
 /* Types                                                                      */
@@ -87,15 +89,14 @@ function formatDate(timestamp: bigint | undefined) {
 
 function statusName(status: number) {
   /*
-   * DevTrust v2 PRStatus:
-   *
-   * 0 = REGISTERED
-   * 1 = STAKING
-   * 2 = MERGED
-   * 3 = APPROVED
-   * 4 = REJECTED
-   * 5 = SETTLED
-   */
+ * DevTrust v3 PRStatus:
+ *
+ * 0 = OPEN
+ * 1 = MERGED
+ * 2 = APPROVED
+ * 3 = REJECTED
+ * 4 = SETTLED
+ */
 
   switch (status) {
     case 0:
@@ -195,26 +196,48 @@ setReputation(reputationResult as bigint);
  * state rather than failing the entire dashboard load.
  */
 try {
-  const sbtResult = await publicClient.readContract({
+  // First get the SBT token IDs owned by this developer.
+  const tokenIdsResult = await publicClient.readContract({
     address: CONTRACT_ADDRESS,
     abi: CONTRACT_ABI,
-    functionName: "getSBTInfo",
+    functionName: "getDeveloperTokens",
     args: [address],
   });
 
-  const sbtResultArray = sbtResult as readonly [
-    bigint,
-    bigint,
-    boolean
-  ];
+  const tokenIds = tokenIdsResult as readonly bigint[];
 
-  setSbt({
-    tokenId: sbtResultArray[0],
-    prId: sbtResultArray[1],
-    exists: sbtResultArray[2],
-  });
+  if (tokenIds.length === 0) {
+    setSbt({
+      tokenId: 0n,
+      prId: 0n,
+      exists: false,
+    });
+  } else {
+    // For now, display the most recently issued SBT.
+    const tokenId = tokenIds[tokenIds.length - 1];
+
+    const sbtResult = await publicClient.readContract({
+      address: CONTRACT_ADDRESS,
+      abi: CONTRACT_ABI,
+      functionName: "getSBTInfo",
+      args: [tokenId],
+    });
+
+    const sbtResultArray = sbtResult as readonly [
+      string,
+      bigint,
+      string,
+      bigint
+    ];
+
+    setSbt({
+      tokenId,
+      prId: sbtResultArray[1],
+      exists: true,
+    });
+  }
 } catch (sbtError) {
-  console.info("No Proof-of-Skill SBT issued yet.", sbtError);
+  console.info("Unable to load Proof-of-Skill SBT.", sbtError);
 
   setSbt({
     tokenId: 0n,
@@ -785,7 +808,7 @@ function PRCard({ pr }: { pr: DeveloperPR }) {
             </span>
 
             <span>
-              Reward pool:{" "}
+              Reviewer reward pool:{" "}
               <span className="text-gray-300">
                 {formatEth(pr.reviewerRewardPool)} ETH
               </span>
@@ -842,7 +865,7 @@ function PRCard({ pr }: { pr: DeveloperPR }) {
         <div className="mt-3 ml-15 flex items-center gap-2 text-xs px-3 py-2 rounded-lg bg-[#00f0ff]/5 border border-[#00f0ff]/15 text-cyan-300">
           <Clock className="w-3.5 h-3.5" />
 
-          24-hour challenge period is active.
+          Challenge period is active.
           Deadline: {formatDate(pr.challengeDeadline)}
         </div>
       )}
@@ -923,6 +946,335 @@ function SBTCard({
         <div className="mt-4 flex items-center gap-2 text-xs text-emerald-400">
           <CheckCircle className="w-3.5 h-3.5" />
           Recorded by the DevTrust contract
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* -------------------------------------------------------------------------- */
+/* Register Contribution                                                      */
+/* -------------------------------------------------------------------------- */
+
+function RegisterContribution({
+  refresh,
+}: {
+  refresh: () => void;
+}) {
+  const { address, isConnected } = useAccount();
+
+  const {
+    registerPR,
+    isLoading,
+    isSuccess,
+    error: transactionError,
+  } = useRegisterPR();
+
+  const [prUrl, setPrUrl] = useState("");
+  const [developerStake, setDeveloperStake] = useState("0.001");
+
+  const [formError, setFormError] = useState("");
+  const [submitted, setSubmitted] = useState(false);
+
+  useEffect(() => {
+    if (isSuccess) {
+      setSubmitted(true);
+      refresh();
+    }
+  }, [isSuccess, refresh]);
+
+  const handleRegister = () => {
+    setFormError("");
+    setSubmitted(false);
+
+    if (!isConnected || !address) {
+      setFormError("Connect your developer wallet first.");
+      return;
+    }
+
+    if (!prUrl.trim()) {
+      setFormError("Enter the GitHub pull request URL.");
+      return;
+    }
+
+    const match = prUrl.trim().match(
+      /^https?:\/\/github\.com\/([^/]+)\/([^/]+)\/pull\/(\d+)\/?$/
+    );
+
+    if (!match) {
+      setFormError(
+        "Enter a valid GitHub pull request URL, for example https://github.com/owner/repository/pull/123"
+      );
+      return;
+    }
+
+    const developerStakeValue = Number(developerStake);
+
+    if (
+      !Number.isFinite(developerStakeValue) ||
+      developerStakeValue < 0.001
+    ) {
+      setFormError(
+        "Developer stake must be at least 0.001 ETH."
+      );
+      return;
+    }
+
+    const repository = `${match[1]}/${match[2]}`;
+    const prNumber = BigInt(match[3]);
+
+    try {
+      /*
+       * V3 registration:
+       * - developer registers the GitHub PR
+       * - developer provides only the developer stake
+       * - company/maintainer configures the PR later
+       * - reviewer reward pool and approval threshold are NOT
+       *   supplied by the developer
+       */
+      registerPR(
+        repository,
+        prNumber,
+        prUrl.trim(),
+        developerStake
+      );
+    } catch (error) {
+      console.error("Failed to register contribution:", error);
+
+      setFormError(
+        error instanceof Error
+          ? error.message
+          : "Could not prepare the registration transaction."
+      );
+    }
+  };
+
+  return (
+    <div className="glass-strong rounded-2xl border border-[#00f0ff]/20 overflow-hidden">
+      <div className="h-1 w-full bg-gradient-to-r from-[#00f0ff] to-[#8b5cf6]" />
+
+      <div className="p-7">
+        <div className="flex items-start justify-between gap-4 mb-2">
+          <div>
+            <div className="flex items-center gap-2 mb-2">
+              <GitMerge className="w-5 h-5 text-[#00f0ff]" />
+
+              <span className="text-xs font-semibold text-[#00f0ff] uppercase tracking-widest">
+                DevTrust v3
+              </span>
+            </div>
+
+            <h2
+              className="text-2xl font-bold"
+              style={{
+                fontFamily: "var(--font-display)",
+              }}
+            >
+              Register Contribution
+            </h2>
+
+            <p className="text-sm text-gray-400 mt-2 max-w-2xl">
+              Register your GitHub pull request on-chain by
+              providing a developer stake. The company or maintainer
+              configures the reviewer reward pool and approval
+              threshold separately.
+            </p>
+          </div>
+
+          <div className="hidden sm:flex w-11 h-11 rounded-xl bg-[#00f0ff]/10 border border-[#00f0ff]/20 items-center justify-center">
+            <Wallet className="w-5 h-5 text-[#00f0ff]" />
+          </div>
+        </div>
+
+        <div className="mt-6 space-y-5">
+          {/* GitHub PR */}
+          <div>
+            <label className="block text-sm font-medium text-gray-300 mb-2">
+              GitHub Pull Request
+            </label>
+
+            <input
+              type="url"
+              value={prUrl}
+              onChange={(e) => setPrUrl(e.target.value)}
+              placeholder="https://github.com/owner/repository/pull/123"
+              disabled={isLoading}
+              className="w-full bg-black/20 border border-white/10 rounded-xl px-4 py-3 text-sm text-white placeholder-gray-600 outline-none focus:border-[#00f0ff]/50 transition-colors"
+            />
+
+            <p className="text-xs text-gray-500 mt-2">
+              The repository and PR number are extracted automatically.
+            </p>
+          </div>
+
+          {/* Developer stake */}
+          <div>
+            <label className="block text-sm font-medium text-gray-300 mb-2">
+              Developer Stake
+            </label>
+
+            <div className="relative">
+              <input
+                type="number"
+                min="0.001"
+                step="0.001"
+                value={developerStake}
+                onChange={(e) => setDeveloperStake(e.target.value)}
+                disabled={isLoading}
+                className="w-full bg-black/20 border border-white/10 rounded-xl px-4 py-3 pr-16 text-sm text-white outline-none focus:border-[#00f0ff]/50 transition-colors"
+              />
+
+              <span className="absolute right-4 top-1/2 -translate-y-1/2 text-xs text-gray-500">
+                ETH
+              </span>
+            </div>
+
+            <p className="text-xs text-gray-500 mt-2">
+              Minimum 0.001 ETH. This stake is returned after the
+              company reaches its final decision.
+            </p>
+          </div>
+
+          {/* V3 workflow explanation */}
+          <div className="rounded-xl border border-[#8b5cf6]/20 bg-[#8b5cf6]/5 p-5">
+            <div className="flex items-start gap-3">
+              <Shield className="w-5 h-5 text-[#8b5cf6] mt-0.5 flex-shrink-0" />
+
+              <div>
+                <h3 className="text-sm font-semibold text-gray-200">
+                  What happens after registration?
+                </h3>
+
+                <div className="mt-3 space-y-2 text-xs text-gray-400 leading-relaxed">
+                  <p>
+                    <span className="text-gray-300 font-medium">
+                      1. Developer:
+                    </span>{" "}
+                    Registers the GitHub PR and provides the developer
+                    stake.
+                  </p>
+
+                  <p>
+                    <span className="text-gray-300 font-medium">
+                      2. Company / Maintainer:
+                    </span>{" "}
+                    Configures the reviewer reward pool and the total
+                    approval-stake threshold.
+                  </p>
+
+                  <p>
+                    <span className="text-gray-300 font-medium">
+                      3. Reviewers:
+                    </span>{" "}
+                    Independently stake ETH on an Approve or Reject
+                    decision.
+                  </p>
+
+                  <p>
+                    <span className="text-gray-300 font-medium">
+                      4. Testing:
+                    </span>{" "}
+                    Once the required approved reviewer stake is
+                    reached, the contribution becomes eligible for
+                    company testing.
+                  </p>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          {/* Transaction summary */}
+          <div className="rounded-xl border border-white/10 bg-black/20 p-5">
+            <div className="flex items-center gap-2 mb-4">
+              <CircleDollarSign className="w-4 h-4 text-[#00f0ff]" />
+
+              <span className="text-sm font-semibold text-gray-200">
+                Transaction Summary
+              </span>
+            </div>
+
+            <div className="space-y-3 text-sm">
+              <div className="flex justify-between gap-4">
+                <span className="text-gray-500">
+                  Developer stake
+                </span>
+
+                <span className="font-mono text-gray-300">
+                  {developerStake || "0"} ETH
+                </span>
+              </div>
+
+              <div className="border-t border-white/10 pt-3 flex justify-between gap-4">
+                <span className="font-semibold text-gray-300">
+                  Total sent by developer
+                </span>
+
+                <span className="font-mono font-semibold text-[#00f0ff]">
+                  {developerStake || "0"} ETH
+                </span>
+              </div>
+
+              <div className="border-t border-white/10 pt-3">
+                <p className="text-xs text-gray-500 leading-relaxed">
+                  The developer only funds the developer stake during
+                  registration. The company or maintainer funds the
+                  reviewer reward pool when configuring the PR.
+                </p>
+              </div>
+            </div>
+          </div>
+
+          {/* Error */}
+          {(formError || transactionError) && (
+            <div className="rounded-xl border border-red-500/20 bg-red-500/5 p-4 flex items-start gap-3 text-sm text-red-300">
+              <AlertCircle className="w-5 h-5 flex-shrink-0 mt-0.5" />
+
+              <span>
+                {formError ||
+                  transactionError?.message ||
+                  "Transaction failed."}
+              </span>
+            </div>
+          )}
+
+          {/* Success */}
+          {submitted && isSuccess && (
+            <div className="rounded-xl border border-emerald-500/20 bg-emerald-500/5 p-4 flex items-start gap-3 text-sm text-emerald-300">
+              <CheckCircle className="w-5 h-5 flex-shrink-0 mt-0.5" />
+
+              <div>
+                <p className="font-semibold">
+                  Contribution registered successfully.
+                </p>
+
+                <p className="text-xs text-emerald-400/70 mt-1">
+                  Your PR is now registered on-chain. A company or
+                  maintainer can configure the reviewer reward pool
+                  and approval threshold before reviewers begin
+                  staking.
+                </p>
+              </div>
+            </div>
+          )}
+
+          {/* Register button */}
+          <button
+            onClick={handleRegister}
+            disabled={isLoading}
+            className="w-full rounded-xl px-5 py-3.5 font-semibold text-sm bg-gradient-to-r from-[#00f0ff] to-[#8b5cf6] text-black hover:opacity-90 disabled:opacity-50 disabled:cursor-not-allowed transition-all flex items-center justify-center gap-2"
+          >
+            {isLoading ? (
+              <>
+                <Loader2 className="w-4 h-4 animate-spin" />
+                Processing Registration...
+              </>
+            ) : (
+              <>
+                <GitMerge className="w-4 h-4" />
+                Register Contribution
+              </>
+            )}
+          </button>
         </div>
       </div>
     </div>
@@ -1113,6 +1465,9 @@ export function DeveloperPage() {
         </div>
       </div>
 
+	{/* Register Contribution */}
+      <RegisterContribution refresh={refresh} />
+
       {/* Reputation + Contribution check */}
       <div className="grid lg:grid-cols-2 gap-6">
         <DevTrustScoreCard
@@ -1228,7 +1583,7 @@ export function DeveloperPage() {
             <p className="text-xs text-gray-500 mt-1 leading-relaxed">
               Reputation, PR status, staking information and
               Proof-of-Skill credentials shown here are read from
-              the deployed DevTrust v2 contract on Sepolia.
+              the deployed DevTrust v3 contract on Sepolia.
               GitHub authentication remains the interface-level
               identity gate.
             </p>
